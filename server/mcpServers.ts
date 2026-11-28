@@ -231,10 +231,17 @@ export function getAllowedMcpTools(provider: ProviderType, _modelId?: string): s
     'mcp__context7__get-library-docs',
   ];
 
+  const chatBridgeTools = [
+    'mcp__agentic_chats__list_chats',
+    'mcp__agentic_chats__read_chat',
+    'mcp__agentic_chats__message_chat',
+  ];
+
   if (provider === 'anthropic' || provider === 'codex' || provider === 'gemini') {
     return [
       ...grepTools,
       ...context7Tools,
+      ...chatBridgeTools,
     ];
   }
 

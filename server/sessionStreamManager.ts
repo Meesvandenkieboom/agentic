@@ -187,7 +187,7 @@ export class SessionStreamManager {
   updateWebSocket(sessionId: string, ws: ServerWebSocket<unknown>): void {
     const stream = this.streams.get(sessionId);
     if (stream) {
-      stream.activeWebSockets.add(ws);
+      if (ws.readyState === 1) stream.activeWebSockets.add(ws);
       // Client reconnected — cancel any pending disconnect abort
       this.cancelDisconnectGracePeriod(sessionId);
     }

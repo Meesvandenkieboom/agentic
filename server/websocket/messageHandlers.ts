@@ -16,6 +16,7 @@ import { sessionDb } from "../database";
 import { buildGithubContext, getSystemPrompt, injectWorkingDirIntoAgents } from "../systemPrompt";
 import { configureProvider } from "../providers";
 import { getMcpServers, toCodexMcpServers } from "../mcpServers";
+import { getChatBridgeMcpConfig } from "../chatBridge";
 import { getPortOwnerPid } from "../mcpCleanup";
 import { getOrCreateMcpBridge, isMcpBridgeRegistered } from "../mcpSingletonBridge";
 import { mcpClientManager } from "../mcpClientManager";
@@ -54,6 +55,38 @@ import { getClaudeThinkingOptions } from "./claudeThinking";
 const chatSubmissions = new Set<string>();
 // Providers that run their own agent runtime and persist turns as session_message snapshots.
 const isNativeProvider = (provider?: string) => provider === 'codex' || provider === 'gemini';
+
+export function isChatSubmitting(sessionId: string): boolean {
+  return chatSubmissions.has(sessionId);
+}
+
+/** Wake an idle chat from an internal caller (e.g., inter-chat coordination MCP) without requiring an open tab. */
+export async function triggerInternalChatTurn(
+  sessionId: string,
+  content: string,
+  activeQueries: Map<string, unknown>,
+): Promise<void> {
+  if (chatSubmissions.has(sessionId) || codexSessions.isActive(sessionId) || geminiSessions.isActive(sessionId)) {
+    throw new Error('This chat already has an active turn.');
+  }
+  chatSubmissions.add(sessionId);
+  const headlessWs = {
+    readyState: 0,
+    data: { type: 'chat' as const, sessionId },
+    send(payload: string) { sessionStreamManager.safeSend(sessionId, payload); },
+  } as unknown as ChatWebSocket;
+  try {
+    await handleChatMessage(headlessWs, { type: 'chat', sessionId, content, internal: true }, activeQueries);
+  } catch (error) {
+    turnNotifications.finish(sessionId, 'error');
+    throw error;
+  } finally {
+    chatSubmissions.delete(sessionId);
+    if (sessionStreamManager.waitsForStopCompletion(sessionId)) {
+      sessionStreamManager.cleanupSession(sessionId, 'codex_done');
+    }
+  }
+}
 
 export async function handleWebSocketMessage(
   ws: ChatWebSocket,
@@ -241,7 +274,7 @@ async function handleChatMessage(
   // Save user message to database
   const contentForDb = typeof content === 'string' ? content : JSON.stringify(content);
   const savedUserMessage = sessionDb.addMessage(sessionId as string, 'user', contentForDb);
-  if (isNativeProvider(MODEL_MAP[effectiveModelId]?.provider)) {
+  if (isNativeProvider(MODEL_MAP[effectiveModelId]?.provider) || data.internal === true) {
     ws.send(JSON.stringify({ type: 'session_message', sessionId, message: savedUserMessage, clientMessageId: data.clientMessageId }));
   }
 
@@ -310,8 +343,9 @@ async function handleChatMessage(
     }).catch(err => console.warn('Title generation failed:', err));
   }
 
-  // Get MCP servers
+  // Get MCP servers (+ built-in inter-chat coordination MCP for Claude, Codex, and Gemini)
   const mcpServers = await getMcpServers(providerType, apiModelId);
+  mcpServers.agentic_chats = getChatBridgeMcpConfig(sessionId as string);
 
   console.log(`📨 [${apiModelId} @ ${provider}] Session: ${sessionId?.toString().substring(0, 8)} (${session.mode} mode) ${isNewStream ? '🆕 NEW SUBPROCESS' : '♻️ CONTINUE SUBPROCESS'}`);
 

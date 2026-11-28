@@ -64,7 +64,8 @@ import { handleGitHubRoutes } from "./routes/github";
 import { handleAgentRoutes } from "./routes/agents";
 import { handleSkillRoutes } from "./routes/skills";
 import { handleMCPServerRoutes } from "./routes/mcpServers";
-import { handleWebSocketMessage } from "./websocket/messageHandlers";
+import { handleChatBridgeMcpRoute } from "./chatBridge";
+import { handleWebSocketMessage, isChatSubmitting, triggerInternalChatTurn } from "./websocket/messageHandlers";
 import type { ChatWebSocketData } from "./websocket/types";
 import { codexAppServer } from './codex/appServer';
 import { acpConnection } from './gemini/acp';
@@ -244,6 +245,13 @@ const server = Bun.serve({
       }
       return;
     }
+
+    // Built-in inter-chat coordination MCP endpoint (authenticated by per-process bearer token)
+    const chatBridgeResponse = await handleChatBridgeMcpRoute(req, url, activeQueries, {
+      isChatSubmitting,
+      triggerInternalChatTurn,
+    });
+    if (chatBridgeResponse) return chatBridgeResponse;
 
     // Try session routes
     const telegramResponse = await handleTelegramRoutes(req, url);

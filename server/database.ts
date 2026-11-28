@@ -811,6 +811,48 @@ export class SessionDatabase {
     return { sessions, recreatedDirectories };
   }
 
+  getRecentSessions(limit = 30): Session[] {
+    return this.db
+      .query<Session, [number]>(
+        `SELECT
+          s.id,
+          s.title,
+          s.created_at,
+          s.updated_at,
+          s.pinned_at,
+          s.working_directory,
+          s.permission_mode,
+          s.mode,
+          s.sdk_session_id,
+          s.context_input_tokens,
+          s.context_window,
+          s.context_percentage,
+          s.output_tokens,
+          s.github_repo,
+          s.parent_session_id,
+          s.branch_point_message_id,
+          s.branch_history_mode,
+          s.inherited_message_count,
+          s.handoff_pending,
+          s.context_fidelity,
+          s.model,
+          s.workspace_id,
+          s.metadata_directory,
+          w.path as workspace_path,
+          w.origin as workspace_origin,
+          w.status as workspace_status,
+          w.error as workspace_error,
+          w.managed_root,
+          COALESCE(s.inherited_message_count, 0) as message_count
+        FROM sessions s
+        LEFT JOIN workspaces w ON s.workspace_id = w.id
+        WHERE s.deleted_at IS NULL
+        ORDER BY s.updated_at DESC
+        LIMIT ?`
+      )
+      .all(limit);
+  }
+
   getSession(sessionId: string): Session | null {
     const session = this.db
       .query<Session, [string]>(
@@ -1123,6 +1165,21 @@ export class SessionDatabase {
       'SELECT id, session_id, type, content, timestamp, ordinal FROM messages WHERE id = ?'
     );
     // Preserve the resolved order without sorting large content blobs in SQLite.
+    const messages: SessionMessage[] = [];
+    for (const id of ids) {
+      const message = read.get(id);
+      if (message) messages.push(message);
+    }
+    return messages;
+  }
+
+  /** Fetch only the last `limit` messages of a session (including shared branch ancestors). */
+  getRecentSessionMessages(sessionId: string, limit: number): SessionMessage[] {
+    if (limit <= 0) return [];
+    const ids = this.resolveSessionMessageIds(sessionId).slice(-limit);
+    const read = this.db.query<SessionMessage, [string]>(
+      'SELECT id, session_id, type, content, timestamp, ordinal FROM messages WHERE id = ?'
+    );
     const messages: SessionMessage[] = [];
     for (const id of ids) {
       const message = read.get(id);
