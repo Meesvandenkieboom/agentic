@@ -164,8 +164,19 @@ describe('OrchestratorMcpServer HTTP MCP protocol & cancellation', () => {
       headers: { Authorization: authHeader, 'Content-Type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
     });
-    const listJson = (await listRes.json()) as { result: { tools: Array<{ name: string }> } };
+    const listJson = (await listRes.json()) as {
+      result: {
+        tools: Array<{
+          name: string;
+          annotations?: { readOnlyHint?: boolean; openWorldHint?: boolean };
+          _meta?: Record<string, unknown>;
+        }>;
+      };
+    };
     expect(listJson.result.tools.map(t => t.name)).toEqual([ORCHESTRATOR_TOOL_NAME]);
+    // Claude Code CLI requires readOnlyHint: true on MCP tools for parallel execution.
+    expect(listJson.result.tools[0].annotations?.readOnlyHint).toBe(true);
+    expect(listJson.result.tools[0]._meta?.['anthropic/alwaysLoad']).toBe(true);
 
     // 4. tools/call runs subagent with current model + effort and records progress
     const updates: Array<{ id: string; status: string; nested: number }> = [];
@@ -230,6 +241,95 @@ describe('OrchestratorMcpServer HTTP MCP protocol & cancellation', () => {
     const abortedJson = (await abortedRes.json()) as { result: { isError?: boolean; content: Array<{ text: string }> } };
     expect(abortedJson.result.isError).toBe(true);
     expect(abortedJson.result.content[0].text).toContain('cancelled');
+  });
+
+  it('streams SSE progress notifications and starts per-subagent timeout only after acquiring a concurrency slot', async () => {
+    const parentAbort = new AbortController();
+    const starts: Record<string, number> = {};
+    const ends: Record<string, number> = {};
+
+    mcpServer = new OrchestratorMcpServer({
+      maxConcurrentPerSession: 1,
+      timeoutMs: 220,
+      getSession: (id) =>
+        id === 'sess-1'
+          ? {
+              id,
+              model: 'opus-5-5',
+              subagent_model: 'gemini-4-neon',
+              subagent_effort: 'high',
+              working_directory: '/tmp/ws',
+              workspace_path: '/tmp/ws',
+              metadata_directory: '/tmp/meta',
+            }
+          : null,
+      getParentAbortSignal: () => parentAbort.signal,
+      runSubagent: async (req) => {
+        starts[req.role] = Date.now();
+        req.onNestedTool?.({ type: 'tool_use', id: `t-${req.role}`, name: 'Bash', input: { command: 'echo ok' } });
+        const delayMs = req.role === 'first' ? 140 : 120;
+        await new Promise(resolve => setTimeout(resolve, delayMs));
+        ends[req.role] = Date.now();
+        return { text: `ok:${req.role}`, modelName: 'Gemini 4 Neon', effort: 'high', provider: 'gemini' };
+      },
+    });
+
+    const cfg = await mcpServer.getMcpServerConfig('sess-1', 'anthropic');
+    const url = String(cfg.url);
+    const authHeader = (cfg.headers as Record<string, string>).Authorization;
+
+    const invokeSse = async (id: number, role: string, progressToken: string) => {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          Authorization: authHeader,
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id,
+          method: 'tools/call',
+          params: {
+            name: ORCHESTRATOR_TOOL_NAME,
+            arguments: { role, description: role, prompt: `run ${role}` },
+            _meta: { progressToken },
+          },
+        }),
+      });
+      expect(res.status).toBe(200);
+      expect(res.headers.get('content-type')).toContain('text/event-stream');
+      return res.text();
+    };
+
+    // Total wall time (~260ms) exceeds timeoutMs (220ms), yet both succeed because
+    // the second call's timeout only starts once it acquires the semaphore slot.
+    const [sse1, sse2] = await Promise.all([
+      invokeSse(10, 'first', 'tok-1'),
+      invokeSse(11, 'second', 'tok-2'),
+    ]);
+
+    const parseSsePayloads = (raw: string) =>
+      raw
+        .split('\n\n')
+        .map(chunk => chunk.split('\n').find(line => line.startsWith('data: '))?.slice(6))
+        .filter((line): line is string => Boolean(line))
+        .map(line => JSON.parse(line) as Record<string, unknown>);
+
+    const events1 = parseSsePayloads(sse1);
+    const events2 = parseSsePayloads(sse2);
+
+    // Both streams emit notifications/progress before the final JSON-RPC result
+    expect(events1.some(e => e.method === 'notifications/progress')).toBe(true);
+    expect(events2.some(e => e.method === 'notifications/progress')).toBe(true);
+
+    const final1 = events1.find(e => e.id === 10) as { result: { isError?: boolean; content: Array<{ text: string }> } };
+    const final2 = events2.find(e => e.id === 11) as { result: { isError?: boolean; content: Array<{ text: string }> } };
+    expect(final1.result.isError).toBeUndefined();
+    expect(final1.result.content[0].text).toContain('ok:first');
+    expect(final2.result.isError).toBeUndefined();
+    expect(final2.result.content[0].text).toContain('ok:second');
+    expect(starts.second).toBeGreaterThanOrEqual(ends.first - 5);
   });
 });
 

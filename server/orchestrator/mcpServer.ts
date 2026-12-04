@@ -13,8 +13,9 @@ import { sessionStreamManager } from '../sessionStreamManager';
 import { orchestratorProgress } from './progressTracker';
 import { runCrossProviderSubagent, type RunSubagentRequest, type RunSubagentResult } from './subagentRunner';
 
-export const SUBAGENT_TIMEOUT_MS = 15 * 60_000; // 15 minutes
-const MAX_CONCURRENT_SUBAGENTS_PER_SESSION = 4;
+export const SUBAGENT_TIMEOUT_MS = 60 * 60_000; // 60 minutes per active subagent run
+const MAX_CONCURRENT_SUBAGENTS_PER_SESSION = 8;
+const SSE_HEARTBEAT_INTERVAL_MS = 15_000;
 
 interface JsonRpcRequest {
   jsonrpc?: string;
@@ -259,7 +260,12 @@ export class OrchestratorMcpServer {
     }
 
     const sendJson = (payload: Record<string, unknown>, status = 200) => {
-      if (res.writableEnded) return;
+      if (res.writableEnded || res.destroyed) return;
+      if (res.headersSent) {
+        res.write(`event: message\ndata: ${JSON.stringify(payload)}\n\n`);
+        res.end();
+        return;
+      }
       res.statusCode = status;
       res.setHeader('Content-Type', 'application/json');
       res.end(JSON.stringify(payload));
@@ -329,6 +335,16 @@ export class OrchestratorMcpServer {
                   name: ORCHESTRATOR_TOOL_NAME,
                   description:
                     'Delegate a scoped task to the configured subagent model (which may run on a different AI provider with its own thinking level). Call multiple times in one message to run independent subtasks in parallel.',
+                  annotations: {
+                    title: 'Run Subagent',
+                    // Claude Code CLI only runs MCP tools concurrently when readOnlyHint is true
+                    // (matching its built-in Agent tool's isConcurrencySafe/isReadOnly behavior).
+                    readOnlyHint: true,
+                    openWorldHint: true,
+                  },
+                  _meta: {
+                    'anthropic/alwaysLoad': true,
+                  },
                   inputSchema: {
                     type: 'object',
                     properties: {
@@ -365,12 +381,76 @@ export class OrchestratorMcpServer {
             return;
           }
 
-          const result = await this.handleRunSubagent(sessionId, msg.id ?? null, msg.params?.arguments, req);
-          sendJson({
-            jsonrpc: '2.0',
-            id: msg.id ?? null,
-            result,
-          });
+          const accept = typeof req.headers.accept === 'string' ? req.headers.accept : '';
+          const useSse = accept.includes('text/event-stream');
+          const rawMeta = msg.params?._meta as Record<string, unknown> | undefined;
+          const progressToken =
+            typeof rawMeta?.progressToken === 'string' || typeof rawMeta?.progressToken === 'number'
+              ? rawMeta.progressToken
+              : undefined;
+
+          let sseProgressCount = 0;
+          let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+
+          const sendSseProgress = (message?: string) => {
+            if (!useSse || res.writableEnded || res.destroyed) return;
+            try {
+              if (progressToken !== undefined) {
+                sseProgressCount += 1;
+                const notif = {
+                  jsonrpc: '2.0',
+                  method: 'notifications/progress',
+                  params: {
+                    progressToken,
+                    progress: sseProgressCount,
+                    ...(message ? { message } : {}),
+                  },
+                };
+                res.write(`event: message\ndata: ${JSON.stringify(notif)}\n\n`);
+              } else {
+                res.write(': keepalive\n\n');
+              }
+            } catch {
+              // Socket closed mid-write; abort listener handles cancellation.
+            }
+          };
+
+          if (useSse) {
+            res.statusCode = 200;
+            res.setHeader('Content-Type', 'text/event-stream');
+            res.setHeader('Cache-Control', 'no-cache, no-transform');
+            res.setHeader('Connection', 'keep-alive');
+            res.flushHeaders();
+            // Flush an immediate heartbeat/progress event so HTTP clients never hit TTFB/idle timeouts.
+            sendSseProgress('Starting subagent');
+            heartbeatTimer = setInterval(() => sendSseProgress('Subagent running'), SSE_HEARTBEAT_INTERVAL_MS);
+            heartbeatTimer.unref?.();
+          }
+
+          try {
+            const result = await this.handleRunSubagent(
+              sessionId,
+              msg.id ?? null,
+              msg.params?.arguments,
+              res,
+              useSse ? sendSseProgress : undefined
+            );
+            const rpcResponse = {
+              jsonrpc: '2.0',
+              id: msg.id ?? null,
+              result,
+            };
+            if (useSse) {
+              if (!res.writableEnded && !res.destroyed) {
+                res.write(`event: message\ndata: ${JSON.stringify(rpcResponse)}\n\n`);
+                res.end();
+              }
+            } else {
+              sendJson(rpcResponse);
+            }
+          } finally {
+            if (heartbeatTimer) clearInterval(heartbeatTimer);
+          }
           return;
         }
 
@@ -403,7 +483,8 @@ export class OrchestratorMcpServer {
     sessionId: string,
     rpcId: string | number | null,
     rawArgs: unknown,
-    req: http.IncomingMessage
+    res: http.ServerResponse,
+    onProgressTick?: (message?: string) => void
   ): Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }> {
     const args = (rawArgs && typeof rawArgs === 'object' ? rawArgs : {}) as Record<string, unknown>;
     const role = typeof args.role === 'string' && args.role.trim() ? args.role.trim() : 'Subagent';
@@ -453,24 +534,21 @@ export class OrchestratorMcpServer {
     const effectiveSubEffort = normalizeEffortForProvider(session.subagent_effort, subModelCfg.provider);
     const workingDir = getRuntimeSessionPaths(session).workspace;
 
-    // Combine parent abort, RPC cancel, HTTP socket close, and per-subagent timeout
+    // Combine parent abort, RPC cancel, HTTP client disconnect, and active-run timeout
     const runController = new AbortController();
     const rpcKey = rpcId !== null ? `${sessionId}:${String(rpcId)}` : null;
     if (rpcKey) this.activeRpcControllers.set(rpcKey, runController);
 
     const onParentAbort = () => runController.abort();
-    const onSocketClose = () => {
-      if (!req.complete) runController.abort();
+    const onResponseClose = () => {
+      if (!res.writableEnded) runController.abort();
     };
     parentSignal.addEventListener('abort', onParentAbort, { once: true });
-    req.on('close', onSocketClose);
+    res.on('close', onResponseClose);
 
     const timeoutMs = this.deps.timeoutMs ?? SUBAGENT_TIMEOUT_MS;
     let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      runController.abort();
-    }, timeoutMs);
+    let timer: ReturnType<typeof setTimeout> | null = null;
 
     const progress = orchestratorProgress.beginRun(
       sessionId,
@@ -487,10 +565,17 @@ export class OrchestratorMcpServer {
       if (runController.signal.aborted) {
         progress.setStatus('cancelled');
         return {
-          content: [{ type: 'text', text: timedOut ? 'Subagent timed out before starting.' : 'Subagent cancelled.' }],
+          content: [{ type: 'text', text: 'Subagent cancelled before starting.' }],
           isError: true,
         };
       }
+
+      // Start the per-subagent timeout only once this subagent actually begins running,
+      // so queued subagents never burn their timeout waiting for a concurrency slot.
+      timer = setTimeout(() => {
+        timedOut = true;
+        runController.abort();
+      }, timeoutMs);
 
       console.log(`🤖 [Orchestrator] Spawning subagent (${role}) on ${subModelCfg.name} [${effectiveSubEffort}] for session ${sessionId.slice(0, 8)}`);
 
@@ -516,6 +601,7 @@ export class OrchestratorMcpServer {
         onNestedTool: (tool) => {
           if (!runController.signal.aborted) {
             progress.addNestedTool(tool);
+            onProgressTick?.(`${role}: ${tool.name}`);
           }
         },
       });
@@ -542,9 +628,9 @@ export class OrchestratorMcpServer {
         isError: true,
       };
     } finally {
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       parentSignal.removeEventListener('abort', onParentAbort);
-      req.off('close', onSocketClose);
+      res.off('close', onResponseClose);
       if (rpcKey) this.activeRpcControllers.delete(rpcKey);
       release?.();
       progress.cleanup();
