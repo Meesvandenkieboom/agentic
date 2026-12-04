@@ -46,10 +46,13 @@ interface NewChatWelcomeProps {
   onRepoSelected?: (repoUrl: string, repoName: string) => void;
   selectedRepo?: { url: string; name: string } | null;
   selectedModel?: string;
+  subagentModel?: string | null;
   onDirectorySelected?: (path: string) => void;
   selectedDirectory?: string | null;
   reasoningEffort?: ReasoningEffort;
   onReasoningEffortChange?: (effort: ReasoningEffort) => void;
+  subagentEffort?: ReasoningEffort;
+  onSubagentEffortChange?: (effort: ReasoningEffort) => void;
 }
 
 const CAPABILITIES = [
@@ -60,7 +63,7 @@ const CAPABILITIES = [
   "I can analyze data and files"
 ];
 
-export function NewChatWelcome({ onSubmit, onStop, disabled, isGenerating, isCloning, isPlanMode, onTogglePlanMode, availableCommands = [], onOpenBuildWizard: _onOpenBuildWizard, mode, onRepoSelected, selectedRepo, selectedModel, onDirectorySelected, selectedDirectory, reasoningEffort, onReasoningEffortChange }: NewChatWelcomeProps) {
+export function NewChatWelcome({ onSubmit, onStop, disabled, isGenerating, isCloning, isPlanMode, onTogglePlanMode, availableCommands = [], onOpenBuildWizard: _onOpenBuildWizard, mode, onRepoSelected, selectedRepo, selectedModel, subagentModel, onDirectorySelected, selectedDirectory, reasoningEffort, onReasoningEffortChange, subagentEffort, onSubagentEffortChange }: NewChatWelcomeProps) {
   const [inputValue, setInputValue] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -532,12 +535,25 @@ export function NewChatWelcome({ onSubmit, onStop, disabled, isGenerating, isClo
                       </button>
                     )}
 
-                    {/* Reasoning Effort selector */}
+                    {/* Reasoning Effort selector(s) */}
                     {reasoningEffort && onReasoningEffortChange && (
                       <ReasoningEffortSelector
                         effort={reasoningEffort}
                         onChange={onReasoningEffortChange}
                         provider={getModelConfig(selectedModel || '')?.provider}
+                        labelPrefix={subagentModel ? 'Orch' : undefined}
+                        modelLabel={getModelConfig(selectedModel || '')?.name}
+                        welcomeStyle
+                      />
+                    )}
+                    {subagentModel && subagentEffort && onSubagentEffortChange && (
+                      <ReasoningEffortSelector
+                        effort={subagentEffort}
+                        onChange={onSubagentEffortChange}
+                        provider={getModelConfig(subagentModel)?.provider}
+                        labelPrefix="Sub"
+                        icon="bot"
+                        modelLabel={getModelConfig(subagentModel)?.name}
                         welcomeStyle
                       />
                     )}

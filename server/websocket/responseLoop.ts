@@ -14,6 +14,8 @@ import { sessionStreamManager } from "../sessionStreamManager";
 import { processContextUsage } from "./contextUsageHandler";
 import { ArtifactStreamParser } from "../artifacts/streamParser";
 import type { ArtifactMeta } from "../artifacts/types";
+import { isOrchestratorSubagentTool } from "../../shared/orchestrator";
+import { orchestratorProgress } from "../orchestrator/progressTracker";
 
 /**
  * Type guard to check if a message is a compact boundary message
@@ -124,6 +126,32 @@ export function startResponseLoop(
     let contextTokens: number | undefined;
 
     const sessionStartTime = Date.now();
+
+    // Forward cross-provider orchestrator subagent progress directly into persisted
+    // message blocks and live WebSocket updates when this session uses an orchestrator pair.
+    if (sessionData?.subagent_model) {
+      orchestratorProgress.setSink(sessionId, (toolUseId, meta) => {
+        if (streamSignal?.aborted) return;
+        for (const item of currentMessageContent) {
+          if (item && typeof item === 'object' && (item as Record<string, unknown>).type === 'tool_use' && (item as Record<string, unknown>).id === toolUseId) {
+            Object.assign(item as Record<string, unknown>, meta);
+            if (currentMessageId) {
+              try { sessionDb.updateMessage(currentMessageId, JSON.stringify(currentMessageContent)); } catch { /* ignore */ }
+            }
+            break;
+          }
+        }
+        sessionStreamManager.safeSend(sessionId, JSON.stringify({
+          type: 'tool_use',
+          toolId: toolUseId,
+          subagentModel: meta.subagentModel,
+          subagentEffort: meta.subagentEffort,
+          subagentStatus: meta.subagentStatus,
+          nestedTools: meta.nestedTools,
+          sessionId,
+        }));
+      });
+    }
 
     // Heartbeat every 30 seconds to prevent WebSocket idle timeout
     const heartbeatInterval = setInterval(() => {
@@ -333,6 +361,7 @@ export function startResponseLoop(
       await handleLoopError(error, sessionId, activeQueries, currentMessageContent, currentTextResponse, currentMessageId, onLoopError, streamSignal);
     } finally {
       clearInterval(heartbeatInterval);
+      if (sessionData?.subagent_model) orchestratorProgress.clearSession(sessionId);
       // Idle cleanup aborts the iterator too. Release its query reference even
       // when the iterator finishes normally instead of throwing AbortError.
       if (activeQueries.get(sessionId) === result) activeQueries.delete(sessionId);
@@ -667,6 +696,10 @@ function handleAssistantMessage(
   const blocksToAppend: unknown[] = [];
   for (const block of content as Array<Record<string, unknown>>) {
     if (block.type === 'text') continue;
+    if (block.type === 'tool_use' && typeof block.id === 'string' && typeof block.name === 'string' && isOrchestratorSubagentTool(block.name)) {
+      const meta = orchestratorProgress.getMetadata(sessionId, block.id);
+      if (meta) Object.assign(block, meta);
+    }
     blocksToAppend.push(block);
   }
   if (blocksToAppend.length > 0) {
@@ -706,11 +739,20 @@ function handleAssistantMessage(
     }
 
     // Regular tool use
+    const subMeta = typeof block.id === 'string' && typeof block.name === 'string' && isOrchestratorSubagentTool(block.name)
+      ? orchestratorProgress.getMetadata(sessionId, block.id)
+      : undefined;
     sessionStreamManager.safeSend(sessionId, JSON.stringify({
       type: 'tool_use',
       toolId: block.id,
       toolName: block.name,
       toolInput: block.input,
+      ...(subMeta ? {
+        subagentModel: subMeta.subagentModel,
+        subagentEffort: subMeta.subagentEffort,
+        subagentStatus: subMeta.subagentStatus,
+        nestedTools: subMeta.nestedTools,
+      } : {}),
       sessionId,
     }));
   }

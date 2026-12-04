@@ -32,6 +32,70 @@ export interface ProviderConfig {
 // Cache for API keys to avoid repeated reads from process.env
 // This cache is populated on first call to getProviders() AFTER .env is loaded
 let cachedAnthropicKey: string | null = null;
+let inFlightOAuthRefresh: Promise<OAuthTokens> | null = null;
+
+async function refreshAnthropicOAuthSingleFlight(refreshToken: string): Promise<OAuthTokens> {
+  if (!inFlightOAuthRefresh) {
+    inFlightOAuthRefresh = (async () => {
+      const newTokens = await refreshAccessToken(refreshToken);
+      await saveTokens(newTokens);
+      return newTokens;
+    })().finally(() => {
+      inFlightOAuthRefresh = null;
+    });
+  }
+  return inFlightOAuthRefresh;
+}
+
+/**
+ * Purely resolve Anthropic auth environment variables without mutating global `process.env`.
+ * Safe for concurrent Claude chats and cross-provider Anthropic subagents.
+ */
+export async function resolveAnthropicAuthEnv(): Promise<Record<string, string>> {
+  const providers = await getProviders();
+  const config = providers.anthropic;
+
+  if (config.oauthTokens) {
+    let tokens = config.oauthTokens;
+    if (isTokenExpired(tokens.expiresAt)) {
+      console.log('⏳ OAuth token expired, refreshing...');
+      try {
+        tokens = await refreshAnthropicOAuthSingleFlight(tokens.refreshToken);
+        console.log('✅ OAuth token refreshed successfully');
+      } catch (error) {
+        console.error('❌ Failed to refresh OAuth token:', error);
+        console.log('⚠️  Falling back to API key authentication');
+      }
+    }
+
+    if (tokens && !isTokenExpired(tokens.expiresAt)) {
+      return { CLAUDE_CODE_OAUTH_TOKEN: tokens.accessToken };
+    }
+  }
+
+  if (!config.apiKey || config.apiKey.trim() === '') {
+    throw new Error(
+      'Missing Anthropic API key. ' +
+      'Please set ANTHROPIC_API_KEY in your .env file. ' +
+      'Get your API key from https://console.anthropic.com/ or run "bun run login" to use OAuth'
+    );
+  }
+
+  return {
+    ANTHROPIC_API_KEY: config.apiKey,
+    ...(config.baseUrl ? { ANTHROPIC_BASE_URL: config.baseUrl } : {}),
+  };
+}
+
+/** Build a clean env object for spawning a Claude SDK subprocess with resolved auth. */
+export function buildClaudeSubprocessEnv(authEnv: Record<string, string>, extra: Record<string, string> = {}): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = { ...process.env };
+  delete env.CLAUDE_CODE_OAUTH_TOKEN;
+  delete env.ANTHROPIC_AUTH_TOKEN;
+  delete env.ANTHROPIC_API_KEY;
+  delete env.ANTHROPIC_BASE_URL;
+  return { ...env, ...authEnv, ...extra };
+}
 
 /**
  * Provider configurations
@@ -81,76 +145,17 @@ export async function configureProvider(provider: ProviderType): Promise<void> {
   // App Server owns Codex authentication. Starting a Codex chat must not alter
   // the environment used by concurrently starting Claude chats.
   if (provider === 'codex' || provider === 'gemini') return;
-  const providers = await getProviders();
-  const config = providers[provider];
+  const authEnv = await resolveAnthropicAuthEnv();
 
-  // IMPORTANT: Clear ALL auth environment variables first
-  // This ensures clean state when switching providers
+  // Keep process.env synchronized for any legacy callers while resolving auth cleanly first
+  // (never deleting existing keys across an async refresh boundary).
   delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
   delete process.env.ANTHROPIC_AUTH_TOKEN;
   delete process.env.ANTHROPIC_API_KEY;
   delete process.env.ANTHROPIC_BASE_URL;
-
-  // Check if using OAuth for this provider
-  if (provider === 'anthropic' && config.oauthTokens) {
-    // Check if token needs refresh
-    if (isTokenExpired(config.oauthTokens.expiresAt)) {
-      console.log('⏳ OAuth token expired, refreshing...');
-      try {
-        const newTokens = await refreshAccessToken(config.oauthTokens.refreshToken);
-        await saveTokens(newTokens);
-        config.oauthTokens = newTokens;
-        console.log('✅ OAuth token refreshed successfully');
-      } catch (error) {
-        console.error('❌ Failed to refresh OAuth token:', error);
-        console.log('⚠️  Falling back to API key authentication');
-        // Fall through to API key authentication
-      }
-    }
-
-    // For OAuth, use CLAUDE_CODE_OAUTH_TOKEN which the Claude Code CLI uses
-    // This is the correct env var for OAuth authentication with the CLI subprocess
-    if (config.oauthTokens && !isTokenExpired(config.oauthTokens.expiresAt)) {
-      // Use CLAUDE_CODE_OAUTH_TOKEN for OAuth authentication
-      // The Claude Code CLI subprocess will use this for Bearer token auth
-      process.env.CLAUDE_CODE_OAUTH_TOKEN = config.oauthTokens.accessToken;
-
-      return;
-    }
+  for (const [key, value] of Object.entries(authEnv)) {
+    process.env[key] = value;
   }
-
-  // Fall back to API key authentication for other providers
-  if (!config.apiKey || config.apiKey.trim() === '') {
-    let providerName: string;
-    let keyName: string;
-    let instructions: string;
-
-    if (provider === 'anthropic') {
-      providerName = 'Anthropic';
-      keyName = 'ANTHROPIC_API_KEY';
-      instructions = 'Get your API key from https://console.anthropic.com/ or run "bun run login" to use OAuth';
-    } else {
-      providerName = 'Unknown';
-      keyName = 'API_KEY';
-      instructions = 'Check provider documentation';
-    }
-
-    throw new Error(
-      `Missing ${providerName} API key. ` +
-      `Please set ${keyName} in your .env file. ` +
-      `${instructions}`
-    );
-  }
-
-  // Set or clear base URL
-  if (config.baseUrl) {
-    process.env.ANTHROPIC_BASE_URL = config.baseUrl;
-  } else {
-    delete process.env.ANTHROPIC_BASE_URL;
-  }
-
-  // Standard Anthropic API uses x-api-key header
-  process.env.ANTHROPIC_API_KEY = config.apiKey;
 }
 
 /**

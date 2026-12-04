@@ -32,6 +32,8 @@ interface ChatHeaderProps {
   onNewChat: () => void;
   selectedModel: string;
   onModelChange: (modelId: string) => void;
+  subagentModel: string | null;
+  onSubagentModelChange: (modelId: string | null) => void;
   hasMessages: boolean;
   currentSessionId: string | null;
   sessions: Session[];
@@ -50,6 +52,8 @@ export function ChatHeader({
   onNewChat,
   selectedModel,
   onModelChange,
+  subagentModel,
+  onSubagentModelChange,
   hasMessages,
   currentSessionId,
   sessions,
@@ -103,6 +107,8 @@ export function ChatHeader({
                   <ModelSelector
                     selectedModel={selectedModel}
                     onModelChange={onModelChange}
+                    subagentModel={subagentModel}
+                    onSubagentModelChange={onSubagentModelChange}
                     hasMessages={hasMessages}
                     disabled={hasMessages}
                   />

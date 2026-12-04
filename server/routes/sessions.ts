@@ -46,8 +46,28 @@ export async function handleSessionRoutes(
 
   // POST /api/sessions - Create new session
   if (url.pathname === '/api/sessions' && req.method === 'POST') {
-    const body = await req.json() as { title?: string; workingDirectory?: string; mode?: 'general' | 'coder' | 'intense-research' | 'spark'; githubRepo?: string; model?: string };
-    const session = sessionDb.createSession(body.title || 'New Chat', body.workingDirectory, body.mode || 'general', body.githubRepo, normalizeModelId(body.model));
+    const body = await req.json() as {
+      title?: string;
+      workingDirectory?: string;
+      mode?: 'general' | 'coder' | 'intense-research' | 'spark' | 'hive';
+      githubRepo?: string;
+      model?: string;
+      subagentModel?: string | null;
+      effort?: string | null;
+      subagentEffort?: string | null;
+    };
+    const session = sessionDb.createSession(
+      body.title || 'New Chat',
+      body.workingDirectory,
+      body.mode || 'general',
+      body.githubRepo,
+      normalizeModelId(body.model),
+      {
+        subagentModel: body.subagentModel ?? null,
+        effort: body.effort ?? null,
+        subagentEffort: body.subagentEffort ?? null,
+      },
+    );
     return new Response(JSON.stringify(session), {
       headers: { 'Content-Type': 'application/json' },
     });
@@ -289,6 +309,9 @@ export async function handleSessionRoutes(
         mode: session.mode,
         permission_mode: session.permission_mode,
         model: session.model || null,
+        subagent_model: session.subagent_model ?? null,
+        orchestrator_effort: session.orchestrator_effort ?? null,
+        subagent_effort: session.subagent_effort ?? null,
         github_repo: session.github_repo || null,
         created_at: session.created_at,
       },
@@ -345,6 +368,9 @@ export async function handleSessionRoutes(
     const body = await req.json() as {
       messageId?: string;
       model?: string;
+      subagentModel?: string | null;
+      effort?: string | null;
+      subagentEffort?: string | null;
       title?: string;
     };
 
@@ -352,14 +378,23 @@ export async function handleSessionRoutes(
       sessionId,
       messageId: body.messageId,
       model: body.model,
+      subagentModel: body.subagentModel,
+      effort: body.effort,
+      subagentEffort: body.subagentEffort,
       title: body.title
     });
+
+    const orchestration: { subagentModel?: string | null; effort?: string | null; subagentEffort?: string | null } = {};
+    if ('subagentModel' in body) orchestration.subagentModel = body.subagentModel;
+    if ('effort' in body) orchestration.effort = body.effort;
+    if ('subagentEffort' in body) orchestration.subagentEffort = body.subagentEffort;
 
     const branchedSession = sessionDb.createBranchedSession(
       sessionId,
       body.messageId,
-      body.model,
-      body.title
+      body.model ? normalizeModelId(body.model) : undefined,
+      body.title,
+      Object.keys(orchestration).length > 0 ? orchestration : undefined,
     );
 
     if (branchedSession) {
@@ -429,6 +464,45 @@ export async function handleSessionRoutes(
         headers: { 'Content-Type': 'application/json' },
       });
     }
+  }
+
+  // PATCH /api/sessions/:id/orchestration - Update subagent model and/or thinking levels
+  if (url.pathname.match(/^\/api\/sessions\/[^/]+\/orchestration$/) && req.method === 'PATCH') {
+    const sessionId = url.pathname.split('/')[3];
+    const existing = sessionDb.getSession(sessionId);
+    if (!existing) {
+      return new Response(JSON.stringify({ success: false, error: 'Session not found' }), {
+        status: 404,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    const body = await req.json() as {
+      subagentModel?: string | null;
+      effort?: string | null;
+      subagentEffort?: string | null;
+    };
+
+    // Once a chat has messages, Single <-> Orchestrator mode is fixed (branch to switch mode),
+    // while swapping subagent model or either thinking level stays live.
+    if ('subagentModel' in body && existing.message_count > 0) {
+      const wasOrchestrator = !!existing.subagent_model;
+      const willBeOrchestrator = !!(typeof body.subagentModel === 'string' && body.subagentModel.trim());
+      if (wasOrchestrator !== willBeOrchestrator) {
+        return new Response(JSON.stringify({
+          success: false,
+          error: 'Branch this conversation to switch between Single and Orchestrator mode.',
+        }), {
+          status: 409,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+    }
+
+    const updated = sessionDb.updateSessionOrchestration(sessionId, body);
+    return new Response(JSON.stringify({ success: true, session: updated }), {
+      headers: { 'Content-Type': 'application/json' },
+    });
   }
 
   // GET /api/sessions/:id/parent - Get parent session

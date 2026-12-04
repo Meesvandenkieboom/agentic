@@ -199,6 +199,34 @@ GIT WORKFLOW - When making changes to this repository:
 }
 
 /**
+ * Build cross-provider Orchestrator delegation instructions.
+ * Injected only when a session has a `subagent_model` configured.
+ */
+export function buildOrchestratorContext(
+  orchestratorModelName: string,
+  subagentModelName: string,
+  subagentEffort: string
+): string {
+  return `
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+🧩 ORCHESTRATOR MODE ACTIVE
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Orchestrator: ${orchestratorModelName}
+Configured subagent: ${subagentModelName} (thinking: ${subagentEffort})
+
+You have access to the \`run_subagent\` MCP tool (server: \`agentic_orchestrator\`), which delegates scoped subtasks to **${subagentModelName}** running in the same workspace.
+
+ORCHESTRATION GUIDELINES:
+- For substantive tasks (codebase exploration, multi-file changes, test writing, code review, debugging), delegate focused subtasks via \`run_subagent(role, description, prompt)\`.
+- Call \`run_subagent\` multiple times in parallel when subtasks are independent (avoid assigning two parallel subagents to edit the same file).
+- Provide complete, self-contained briefs (relevant file paths, constraints, and expected output) since subagents do not see your private reasoning.
+- For trivial questions or quick single-file lookups, answer directly without spawning a subagent.
+- Always synthesize subagent findings into a clear, verified final response.
+`;
+}
+
+/**
  * Get system prompt based on provider and available agents
  * Includes background process instructions and provider-specific features
  */

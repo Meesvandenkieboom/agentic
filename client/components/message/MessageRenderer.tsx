@@ -69,7 +69,26 @@ export const MessageRenderer = React.memo(function MessageRenderer({ message }: 
     if (prevContent.length !== nextContent.length) return false;
     if (prevContent.length === 0) return true;
 
-    // Compare the LAST block only (the one actively streaming)
+    // Parallel subagent tool_use blocks can update out-of-order (not just the tail block).
+    for (let i = 0; i < prevContent.length; i++) {
+      const prevBlock = prevContent[i];
+      const nextBlock = nextContent[i];
+      if (prevBlock.type !== nextBlock.type) return false;
+      if (prevBlock.type === 'tool_use' && nextBlock.type === 'tool_use') {
+        if (
+          prevBlock.id !== nextBlock.id ||
+          (prevBlock.nestedTools?.length ?? 0) !== (nextBlock.nestedTools?.length ?? 0) ||
+          prevBlock.subagentStatus !== nextBlock.subagentStatus ||
+          prevBlock.subagentModel !== nextBlock.subagentModel ||
+          prevBlock.subagentEffort !== nextBlock.subagentEffort ||
+          prevBlock.input?.status !== nextBlock.input?.status
+        ) {
+          return false;
+        }
+      }
+    }
+
+    // Compare the LAST block for text/thinking streaming updates
     const prevLast = prevContent[prevContent.length - 1];
     const nextLast = nextContent[nextContent.length - 1];
 
@@ -82,11 +101,7 @@ export const MessageRenderer = React.memo(function MessageRenderer({ message }: 
       return prevLast.thinking === nextLast.thinking;
     }
     if (prevLast.type === 'tool_use' && nextLast.type === 'tool_use') {
-      // Tool use blocks: compare id + nested tools length
-      if (prevLast.id !== nextLast.id) return false;
-      const prevNested = prevLast.nestedTools?.length ?? 0;
-      const nextNested = nextLast.nestedTools?.length ?? 0;
-      return prevNested === nextNested;
+      return true;
     }
 
     // For other block types, fall back to reference equality

@@ -87,7 +87,11 @@ export interface ToolUseBlock {
     allowed_domains?: string[];
     url?: string;
     prompt?: string;
+    role?: string;
+    arguments?: unknown;
     subagent_type?: string;
+    output?: string;
+    result?: unknown;
     todos?: TodoItem[];
     notebook_path?: string;
     cell_id?: string;
@@ -95,8 +99,11 @@ export interface ToolUseBlock {
     edit_mode?: string;
     plan?: string;
   };
-  // For Task tools: nested tool calls from spawned agents
+  // For Task and Orchestrator run_subagent tools: nested tool calls & metadata
   nestedTools?: ToolUseBlock[];
+  subagentModel?: string;
+  subagentEffort?: string;
+  subagentStatus?: 'running' | 'completed' | 'failed' | 'cancelled';
 }
 
 export interface TextBlock {

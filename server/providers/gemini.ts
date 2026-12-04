@@ -17,6 +17,8 @@ export interface RunGeminiOptions {
   developerInstructions?: string;
   imagePaths?: string[];
   onSessionId?: (id: string) => void;
+  /** Ephemeral subagent run: never cached in `live`, and abort timeout detaches this run without killing shared `agy acp`. */
+  ephemeral?: boolean;
 }
 
 export interface SteerGeminiOptions {
@@ -114,11 +116,22 @@ export class GeminiSessions {
     this.runs.set(opts.sessionId, run);
     let stopTimer: ReturnType<typeof setTimeout> | undefined;
     let success: boolean | undefined;
+    let resolveEphemeralAbort: ((value: PromptResult) => void) | null = null;
+    const ephemeralAbortPromise = opts.ephemeral
+      ? new Promise<PromptResult>(resolve => { resolveEphemeralAbort = resolve; })
+      : null;
     const cancel = () => {
       run.cancelling = true;
       if (!run.acpSessionId || stopTimer) return;
       try { this.acp.notify('session/cancel', { sessionId: run.acpSessionId }); } catch { /* already disconnected */ }
-      stopTimer = setTimeout(() => this.acp.stop(new Error('Gemini did not finish stopping. It was restarted; send a new message to resume the conversation.')), this.stopTimeoutMs);
+      stopTimer = setTimeout(() => {
+        if (opts.ephemeral) {
+          // Never kill the shared `agy acp` process for a stuck ephemeral subagent run.
+          resolveEphemeralAbort?.({ stopReason: 'cancelled' });
+          return;
+        }
+        this.acp.stop(new Error('Gemini did not finish stopping. It was restarted; send a new message to resume the conversation.'));
+      }, this.stopTimeoutMs);
     };
     opts.signal?.addEventListener('abort', cancel);
     try {
@@ -138,7 +151,7 @@ export class GeminiSessions {
         fresh = true;
         opts.onSessionId?.(id);
       }
-      this.live.add(id);
+      if (!opts.ephemeral) this.live.add(id);
       run.acpSessionId = id;
       await this.acp.request('session/set_config_option', { sessionId: id, configId: 'model', value: opts.model });
       // Not every model offers every level; keep the session default then.
@@ -151,12 +164,15 @@ export class GeminiSessions {
       const blocks = buildPromptBlocks(text, opts.imagePaths);
       let currentGen = ++run.promptGen;
       let currentPromise = this.acp.request<PromptResult>('session/prompt', { sessionId: id, prompt: blocks }, null);
+      if (opts.ephemeral) void currentPromise.catch(() => {});
       run.activePrompt = currentPromise;
 
       let result!: PromptResult;
       for (;;) {
         try {
-          result = await currentPromise;
+          result = ephemeralAbortPromise
+            ? await Promise.race([currentPromise, ephemeralAbortPromise])
+            : await currentPromise;
         } catch (error) {
           if (run.promptGen !== currentGen && run.activePrompt) {
             currentGen = run.promptGen;

@@ -7,6 +7,9 @@
 
 import { useState, useCallback } from 'react';
 import { toast } from '../utils/toast';
+import type { Session } from './useSessionAPI';
+
+export type { Session };
 
 export interface BranchInfo {
   sessionId: string;
@@ -15,16 +18,7 @@ export interface BranchInfo {
   message_count: number;
   branch_point_message_id: string;
   model?: string;
-}
-
-export interface Session {
-  id: string;
-  title: string;
-  parent_session_id?: string;
-  branch_point_message_id?: string;
-  model?: string;
-  workspace_status?: 'ready' | 'preparing' | 'failed';
-  // ... other session fields
+  subagent_model?: string | null;
 }
 
 interface BranchTree {
@@ -37,6 +31,9 @@ interface BranchTree {
 interface BranchConfig {
   messageId?: string;
   model?: string;
+  subagentModel?: string | null;
+  effort?: string | null;
+  subagentEffort?: string | null;
   title?: string;
 }
 

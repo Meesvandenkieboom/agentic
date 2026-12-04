@@ -98,15 +98,10 @@ export function ChatContainer() {
     const stored = localStorage.getItem('agentic-effort');
     return (ALL_EFFORTS as string[]).includes(stored || '') ? (stored as ReasoningEffort) : DEFAULT_EFFORT;
   });
-  const handleEffortChange = (effort: ReasoningEffort) => {
-    setReasoningEffort(effort);
-    localStorage.setItem('agentic-effort', effort);
-  };
-  // Clamp the stored effort to the active provider's ladder (e.g. Codex 'ultra'
-  // has no Claude equivalent). The raw preference stays in state/localStorage so
-  // switching back to Codex restores it.
-  const modelProvider = getModelConfig(selectedModel)?.provider ?? 'anthropic';
-  const effectiveEffort = normalizeEffort(reasoningEffort, modelProvider);
+  // Draft-only orchestration state used strictly for new chats (currentSessionId === null).
+  // Standard default is always Single mode (null); active chats derive directly from `currentSession`.
+  const [draftSubagentModel, setDraftSubagentModel] = useState<string | null>(null);
+  const [draftSubagentEffort, setDraftSubagentEffort] = useState<ReasoningEffort>(DEFAULT_EFFORT);
   const [isBuildWizardOpen, setIsBuildWizardOpen] = useState(false);
   const [selectedRepo, setSelectedRepo] = useState<{ url: string; name: string } | null>(null);
   const [selectedDirectory, setSelectedDirectory] = useState<string | null>(null);
@@ -146,6 +141,76 @@ export function ChatContainer() {
 
   const isLoading = isAnySessionLoading;
   const currentSession = sessions.find(session => session.id === currentSessionId);
+
+  // Active session is the single source of truth once a chat exists; draft state applies only to New Chat.
+  const activeSubagentModel = currentSessionId
+    ? (currentSession?.subagent_model ?? null)
+    : draftSubagentModel;
+  const activeRawEffort: ReasoningEffort =
+    currentSessionId && currentSession?.orchestrator_effort && (ALL_EFFORTS as string[]).includes(currentSession.orchestrator_effort)
+      ? (currentSession.orchestrator_effort as ReasoningEffort)
+      : reasoningEffort;
+  const activeRawSubagentEffort: ReasoningEffort =
+    currentSessionId && currentSession?.subagent_effort && (ALL_EFFORTS as string[]).includes(currentSession.subagent_effort)
+      ? (currentSession.subagent_effort as ReasoningEffort)
+      : draftSubagentEffort;
+
+  const modelProvider = getModelConfig(selectedModel)?.provider ?? 'anthropic';
+  const effectiveEffort = normalizeEffort(activeRawEffort, modelProvider);
+  const subagentProvider = activeSubagentModel ? (getModelConfig(activeSubagentModel)?.provider ?? 'anthropic') : 'anthropic';
+  const effectiveSubagentEffort = normalizeEffort(activeRawSubagentEffort, subagentProvider);
+
+  const patchSessionOrchestration = async (
+    sessionId: string,
+    patch: { subagentModel?: string | null; effort?: ReasoningEffort; subagentEffort?: ReasoningEffort }
+  ) => {
+    try {
+      const res = await fetch(`/api/sessions/${sessionId}/orchestration`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      const data = await res.json() as { success?: boolean; session?: typeof currentSession; error?: string };
+      if (!res.ok || !data.success) {
+        toast.error('Could not update orchestration', { description: data.error || 'Request failed' });
+        return;
+      }
+      if (data.session) {
+        const updated = data.session;
+        setSessions(prev => prev.map(s => s.id === updated.id ? { ...s, ...updated } : s));
+      }
+    } catch {
+      toast.error('Could not update orchestration');
+    }
+  };
+
+  const handleEffortChange = (effort: ReasoningEffort) => {
+    if (currentSessionId) {
+      setSessions(prev => prev.map(s => s.id === currentSessionId ? { ...s, orchestrator_effort: effort } : s));
+      void patchSessionOrchestration(currentSessionId, { effort });
+    } else {
+      setReasoningEffort(effort);
+      localStorage.setItem('agentic-effort', effort);
+    }
+  };
+
+  const handleSubagentModelChange = (modelId: string | null) => {
+    if (currentSessionId) {
+      setSessions(prev => prev.map(s => s.id === currentSessionId ? { ...s, subagent_model: modelId } : s));
+      void patchSessionOrchestration(currentSessionId, { subagentModel: modelId });
+    } else {
+      setDraftSubagentModel(modelId);
+    }
+  };
+
+  const handleSubagentEffortChange = (effort: ReasoningEffort) => {
+    if (currentSessionId) {
+      setSessions(prev => prev.map(s => s.id === currentSessionId ? { ...s, subagent_effort: effort } : s));
+      void patchSessionOrchestration(currentSessionId, { subagentEffort: effort });
+    } else {
+      setDraftSubagentEffort(effort);
+    }
+  };
   const activeCodexTurn = currentSessionId ? activeCodexTurns[currentSessionId] : undefined;
   const queuedInputs = useQueuedInputs();
   const allowSteering = modelProvider === 'codex' || modelProvider === 'gemini'
@@ -266,14 +331,25 @@ export function ChatContainer() {
 
     setCurrentSessionId(sessionId);
 
+    // Sync immediately from already-loaded sessions to avoid any flash on switch
+    const localSession = sessions.find(s => s.id === sessionId);
+    if (localSession) {
+      const sessionModel = normalizeModelId(localSession.model);
+      setSelectedModel(sessionModel);
+      setIsPlanMode(localSession.permission_mode === 'plan');
+      setCurrentSessionMode(sessionModel === 'hive' && !localSession.subagent_model ? 'hive' : localSession.mode);
+    }
+
     const fetchedSessions = await sessionAPI.fetchSessions();
+    setSessions(fetchedSessions);
+    // Guard against rapid switching overwriting the newly selected chat
+    if (currentSessionIdRef.current !== sessionId) return;
     const session = fetchedSessions.find(s => s.id === sessionId);
     if (session) {
       const sessionModel = normalizeModelId(session.model);
       setSelectedModel(sessionModel);
-      localStorage.setItem('agentic-model', sessionModel);
       setIsPlanMode(session.permission_mode === 'plan');
-      setCurrentSessionMode(sessionModel === 'hive' ? 'hive' : session.mode);
+      setCurrentSessionMode(sessionModel === 'hive' && !session.subagent_model ? 'hive' : session.mode);
     }
 
     await loadSlashCommands(sessionId);
@@ -316,6 +392,8 @@ export function ChatContainer() {
   const handleNewChat = () => {
     setCurrentSessionId(null);
     setCurrentSessionMode('general');
+    setDraftSubagentModel(null);
+    setDraftSubagentEffort(DEFAULT_EFFORT);
     setMessages([]);
     setNewChatNonce(n => n + 1);
     setSelectedRepo(null);
@@ -327,6 +405,8 @@ export function ChatContainer() {
   const handleChatDelete = async (chatId: string) => {
     clearCache(chatId);
     if (chatId === currentSessionId) {
+      setDraftSubagentModel(null);
+      setDraftSubagentEffort(DEFAULT_EFFORT);
       setMessages([]);
       closeArtifactPanel();
     }
@@ -536,7 +616,18 @@ export function ChatContainer() {
     try {
       let sessionId = currentSessionId;
       if (!sessionId) {
-        const newSession = await sessionAPI.createSession(undefined, mode || 'general', selectedRepo?.name, selectedDirectory || undefined, selectedModel);
+        const newSession = await sessionAPI.createSession(
+          undefined,
+          mode || 'general',
+          selectedRepo?.name,
+          selectedDirectory || undefined,
+          selectedModel,
+          {
+            subagentModel: activeSubagentModel,
+            effort: effectiveEffort,
+            subagentEffort: activeSubagentModel ? effectiveSubagentEffort : null,
+          },
+        );
         if (!newSession) {
           setSessionLoading(tempSessionId, false);
           return false;
@@ -598,6 +689,8 @@ export function ChatContainer() {
         sessionId,
         model: selectedModel,
         effort: effectiveEffort,
+        subagentModel: activeSubagentModel,
+        subagentEffort: activeSubagentModel ? effectiveSubagentEffort : undefined,
         timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       });
       return true;
@@ -625,6 +718,8 @@ export function ChatContainer() {
     setIsBuildWizardOpen(false);
     setCurrentSessionId(null);
     setCurrentSessionMode('coder');
+    setDraftSubagentModel(null);
+    setDraftSubagentEffort(DEFAULT_EFFORT);
     setMessages([]);
     setTimeout(() => handleSubmit(prompt, undefined, 'coder'), 100);
   };
@@ -659,7 +754,13 @@ export function ChatContainer() {
     return () => window.removeEventListener(BRANCH_MESSAGE_EVENT, handler);
   }, [currentSessionId, messages]);
 
-  const handleBranchConfirm = async (config: { model?: string; title?: string }) => {
+  const handleBranchConfirm = async (config: {
+    model?: string;
+    subagentModel?: string | null;
+    effort?: ReasoningEffort;
+    subagentEffort?: ReasoningEffort;
+    title?: string;
+  }) => {
     if (!branchingSessionId) return;
     let messageId: string | undefined;
     if (branchFromMessage) {
@@ -681,6 +782,9 @@ export function ChatContainer() {
     const branchedSession = await createBranch(branchingSessionId, {
       messageId,
       model: config.model,
+      subagentModel: config.subagentModel,
+      effort: config.effort,
+      subagentEffort: config.subagentEffort,
       title: config.title,
     });
     if (branchedSession) {
@@ -768,6 +872,8 @@ export function ChatContainer() {
           onNewChat={handleNewChat}
           selectedModel={selectedModel}
           onModelChange={handleModelChange}
+          subagentModel={activeSubagentModel}
+          onSubagentModelChange={handleSubagentModelChange}
           hasMessages={messages.length > 0}
           currentSessionId={currentSessionId}
           sessions={sessions}
@@ -796,10 +902,13 @@ export function ChatContainer() {
             onRepoSelected={handleRepoSelected}
             selectedRepo={selectedRepo}
             selectedModel={selectedModel}
+            subagentModel={activeSubagentModel}
             onDirectorySelected={handleDirectorySelected}
             selectedDirectory={selectedDirectory}
             reasoningEffort={effectiveEffort}
             onReasoningEffortChange={handleEffortChange}
+            subagentEffort={effectiveSubagentEffort}
+            onSubagentEffortChange={handleSubagentEffortChange}
           />
         ) : (
           <>
@@ -844,12 +953,15 @@ export function ChatContainer() {
                 mode={currentSessionId ? currentSessionMode : undefined}
                 availableCommands={availableCommands}
                 selectedModel={selectedModel}
+                subagentModel={activeSubagentModel}
                 sessionId={currentSessionId}
                 onRepoSelected={handleRepoSelected}
                 selectedRepo={selectedRepo}
                 connectedRepo={currentSessionId ? sessions.find(s => s.id === currentSessionId)?.github_repo : null}
                 reasoningEffort={effectiveEffort}
                 onReasoningEffortChange={handleEffortChange}
+                subagentEffort={effectiveSubagentEffort}
+                onSubagentEffortChange={handleSubagentEffortChange}
               />
             )}
           </>
@@ -888,20 +1000,25 @@ export function ChatContainer() {
         <BuildWizard onComplete={handleBuildComplete} onClose={() => setIsBuildWizardOpen(false)} />
       )}
 
-      {branchDialogOpen && branchingSessionId && (
-        <BranchDialog
-          isOpen={branchDialogOpen}
-          onClose={() => { setBranchDialogOpen(false); setBranchingSessionId(null); setBranchFromMessage(null); }}
-          onConfirm={handleBranchConfirm}
-          parentSessionTitle={
-            sessions.find(s => s.id === branchingSessionId)?.title || 'Chat'
-          }
-          messagePreview={branchFromMessage?.preview || undefined}
-          messageIndex={branchFromMessage?.index}
-          currentModel={normalizeModelId(sessions.find(s => s.id === branchingSessionId)?.model)}
-          workspaceOrigin={sessions.find(s => s.id === branchingSessionId)?.workspace_origin}
-        />
-      )}
+      {branchDialogOpen && branchingSessionId && (() => {
+        const target = sessions.find(s => s.id === branchingSessionId);
+        return (
+          <BranchDialog
+            key={`${branchingSessionId}-${branchFromMessage?.id || 'tip'}`}
+            isOpen={branchDialogOpen}
+            onClose={() => { setBranchDialogOpen(false); setBranchingSessionId(null); setBranchFromMessage(null); }}
+            onConfirm={handleBranchConfirm}
+            parentSessionTitle={target?.title || 'Chat'}
+            messagePreview={branchFromMessage?.preview || undefined}
+            messageIndex={branchFromMessage?.index}
+            currentModel={normalizeModelId(target?.model)}
+            currentSubagentModel={target?.subagent_model ?? null}
+            currentEffort={(target?.orchestrator_effort as ReasoningEffort) || effectiveEffort}
+            currentSubagentEffort={(target?.subagent_effort as ReasoningEffort) || effectiveSubagentEffort}
+            workspaceOrigin={target?.workspace_origin}
+          />
+        );
+      })()}
 
       {messages.length > 0 && <ScrollButton scrollContainerRef={scrollContainerRef} />}
     </div>

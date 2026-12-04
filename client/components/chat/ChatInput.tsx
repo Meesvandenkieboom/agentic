@@ -53,6 +53,7 @@ interface ChatInputProps {
   mode?: 'general' | 'coder' | 'intense-research' | 'spark' | 'hive';
   availableCommands?: SlashCommand[];
   selectedModel?: string;
+  subagentModel?: string | null;
   sessionId?: string | null;
   onRepoSelected?: (repoUrl: string, repoName: string) => void;
   selectedRepo?: { url: string; name: string } | null;
@@ -60,6 +61,8 @@ interface ChatInputProps {
   connectedRepo?: string | null;
   reasoningEffort?: ReasoningEffort;
   onReasoningEffortChange?: (effort: ReasoningEffort) => void;
+  subagentEffort?: ReasoningEffort;
+  onSubagentEffortChange?: (effort: ReasoningEffort) => void;
   /** Follow-ups sent mid-turn that Claude hasn't read yet. */
   queuedMessages?: QueuedInput[];
   /** Undelivered follow-ups to put back into the draft. */
@@ -67,7 +70,7 @@ interface ChatInputProps {
   onDraftRestored?: () => void;
 }
 
-export function ChatInput({ onSubmit, onStop, disabled, isGenerating, allowSteering, isCloning, placeholder, isPlanMode, onTogglePlanMode, backgroundProcesses: _backgroundProcesses = [], onKillProcess: _onKillProcess, mode, availableCommands = [], selectedModel, sessionId, onRepoSelected, selectedRepo, connectedRepo, reasoningEffort, onReasoningEffortChange, queuedMessages = [], restoredDraft, onDraftRestored }: ChatInputProps) {
+export function ChatInput({ onSubmit, onStop, disabled, isGenerating, allowSteering, isCloning, placeholder, isPlanMode, onTogglePlanMode, backgroundProcesses: _backgroundProcesses = [], onKillProcess: _onKillProcess, mode, availableCommands = [], selectedModel, subagentModel, sessionId, onRepoSelected, selectedRepo, connectedRepo, reasoningEffort, onReasoningEffortChange, subagentEffort, onSubagentEffortChange, queuedMessages = [], restoredDraft, onDraftRestored }: ChatInputProps) {
   const [value, setValue] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -470,12 +473,24 @@ export function ChatInput({ onSubmit, onStop, disabled, isGenerating, allowSteer
                   </button>
                 )}
 
-                {/* Reasoning Effort selector */}
+                {/* Reasoning Effort selector(s) */}
                 {reasoningEffort && onReasoningEffortChange && (
                   <ReasoningEffortSelector
                     effort={reasoningEffort}
                     onChange={onReasoningEffortChange}
                     provider={getModelConfig(selectedModel || '')?.provider}
+                    labelPrefix={subagentModel ? 'Orch' : undefined}
+                    modelLabel={getModelConfig(selectedModel || '')?.name}
+                  />
+                )}
+                {subagentModel && subagentEffort && onSubagentEffortChange && (
+                  <ReasoningEffortSelector
+                    effort={subagentEffort}
+                    onChange={onSubagentEffortChange}
+                    provider={getModelConfig(subagentModel)?.provider}
+                    labelPrefix="Sub"
+                    icon="bot"
+                    modelLabel={getModelConfig(subagentModel)?.name}
                   />
                 )}
 

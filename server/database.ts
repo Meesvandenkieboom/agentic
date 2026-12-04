@@ -20,6 +20,7 @@
 
 import { Database } from "bun:sqlite";
 import { randomUUID } from "crypto";
+import { normalizeOptionalModelId } from "../client/config/models";
 import { SearchProjection } from './utils/searchProjection';
 import { searchSessions } from './utils/sessionSearch';
 import type { ChatSearchFilter, ChatSearchResponse } from '../shared/chatSearch';
@@ -58,7 +59,7 @@ export interface Session {
   metadata_directory?: string;
   deleted_at?: string;
   permission_mode: 'default' | 'acceptEdits' | 'bypassPermissions' | 'plan';
-  mode: 'general' | 'coder' | 'intense-research' | 'spark';
+  mode: 'general' | 'coder' | 'intense-research' | 'spark' | 'hive';
   sdk_session_id?: string; // SDK's internal session ID for resume functionality
   context_input_tokens?: number;
   context_window?: number;
@@ -73,6 +74,15 @@ export interface Session {
   handoff_pending?: number;
   context_fidelity?: 'native' | 'portable' | 'display';
   model?: string; // Model selection per chat (allows switching models on branch)
+  subagent_model?: string | null; // Optional cross-provider subagent model (null = single-model chat)
+  orchestrator_effort?: string | null; // Persisted orchestrator/primary reasoning effort
+  subagent_effort?: string | null; // Persisted subagent reasoning effort
+}
+
+export interface OrchestrationOptions {
+  subagentModel?: string | null;
+  effort?: string | null;
+  subagentEffort?: string | null;
 }
 
 export interface BranchInfo {
@@ -82,6 +92,7 @@ export interface BranchInfo {
   message_count: number;
   branch_point_message_id: string;
   model?: string;
+  subagent_model?: string | null;
 }
 
 export interface SessionMessage {
@@ -591,6 +602,15 @@ export class SessionDatabase {
       this.db.run(`UPDATE sessions SET context_fidelity = 'portable'
         WHERE parent_session_id IS NOT NULL`);
     }
+    if (!sessionNames.has('subagent_model')) {
+      this.db.run('ALTER TABLE sessions ADD COLUMN subagent_model TEXT');
+    }
+    if (!sessionNames.has('orchestrator_effort')) {
+      this.db.run('ALTER TABLE sessions ADD COLUMN orchestrator_effort TEXT');
+    }
+    if (!sessionNames.has('subagent_effort')) {
+      this.db.run('ALTER TABLE sessions ADD COLUMN subagent_effort TEXT');
+    }
 
     const messageColumns = this.db.query<{ name: string }, []>('PRAGMA table_info(messages)').all();
     if (!messageColumns.some(column => column.name === 'ordinal')) {
@@ -618,7 +638,14 @@ export class SessionDatabase {
   }
 
   // Session operations
-  createSession(title: string = "New Chat", workingDirectory?: string, mode: 'general' | 'coder' | 'intense-research' | 'spark' = 'general', githubRepo?: string, model?: string): Session {
+  createSession(
+    title: string = "New Chat",
+    workingDirectory?: string,
+    mode: Session['mode'] = 'general',
+    githubRepo?: string,
+    model?: string,
+    orchestration?: OrchestrationOptions,
+  ): Session {
     const id = randomUUID();
     const now = new Date().toISOString();
     const workspaceId = randomUUID();
@@ -675,17 +702,25 @@ export class SessionDatabase {
       };
     }
 
+    const subagentModel = normalizeOptionalModelId(orchestration?.subagentModel);
+    const effectiveMode: Session['mode'] = subagentModel && mode === 'hive' ? 'general' : mode;
+    const effectiveModel = subagentModel && model === 'hive' ? 'opus-5-5' : model;
+    const orchestratorEffort = orchestration?.effort?.trim() || null;
+    const subagentEffort = subagentModel ? (orchestration?.subagentEffort?.trim() || null) : null;
+
     try {
-      setupSessionCommands(metadataDirectory, mode);
+      setupSessionCommands(metadataDirectory, effectiveMode);
       this.db.transaction(() => {
         this.insertWorkspace(workspace, now);
         this.db.run(
           `INSERT INTO sessions (
             id, title, created_at, updated_at, working_directory, permission_mode,
-            mode, github_repo, model, workspace_id, metadata_directory
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [id, title, now, now, finalWorkingDir, 'default', mode, githubRepo || null,
-            model || null, workspaceId, metadataDirectory]
+            mode, github_repo, model, subagent_model, orchestrator_effort, subagent_effort,
+            workspace_id, metadata_directory
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [id, title, now, now, finalWorkingDir, 'default', effectiveMode, githubRepo || null,
+            effectiveModel || null, subagentModel, orchestratorEffort, subagentEffort,
+            workspaceId, metadataDirectory]
         );
       })();
     } catch (error) {
@@ -786,6 +821,9 @@ export class SessionDatabase {
           s.handoff_pending,
           s.context_fidelity,
           s.model,
+          s.subagent_model,
+          s.orchestrator_effort,
+          s.subagent_effort,
           s.workspace_id,
           s.metadata_directory,
           w.path as workspace_path,
@@ -836,6 +874,9 @@ export class SessionDatabase {
           s.handoff_pending,
           s.context_fidelity,
           s.model,
+          s.subagent_model,
+          s.orchestrator_effort,
+          s.subagent_effort,
           s.workspace_id,
           s.metadata_directory,
           w.path as workspace_path,
@@ -1189,12 +1230,21 @@ export class SessionDatabase {
    * new machine triggers history injection (same path as branch starts).
    */
   importSession(data: {
-    session: { title?: string; mode?: string; permission_mode?: string; model?: string; github_repo?: string | null };
+    session: {
+      title?: string;
+      mode?: string;
+      permission_mode?: string;
+      model?: string;
+      subagent_model?: string | null;
+      orchestrator_effort?: string | null;
+      subagent_effort?: string | null;
+      github_repo?: string | null;
+    };
     messages: Array<{ type: 'user' | 'assistant'; content: string; timestamp: string }>;
   }): Session | null {
     const now = new Date().toISOString();
 
-    const validModes = ['general', 'coder', 'intense-research', 'spark'];
+    const validModes = ['general', 'coder', 'intense-research', 'spark', 'hive'];
     const mode = (validModes.includes(data.session.mode ?? '') ? data.session.mode : 'general') as Session['mode'];
     const validPermissionModes = ['default', 'acceptEdits', 'bypassPermissions', 'plan'];
     const permissionMode = validPermissionModes.includes(data.session.permission_mode ?? '')
@@ -1207,6 +1257,11 @@ export class SessionDatabase {
       mode,
       data.session.github_repo || undefined,
       data.session.model,
+      {
+        subagentModel: data.session.subagent_model ?? null,
+        effort: data.session.orchestrator_effort ?? null,
+        subagentEffort: data.session.subagent_effort ?? null,
+      },
     );
     const id = session.id;
     this.db.run(
@@ -1233,16 +1288,59 @@ export class SessionDatabase {
     return this.getSession(id);
   }
 
+  /**
+   * Update cross-provider orchestration settings on a session using explicit field presence
+   * (never COALESCE) so `subagentModel: null` clears cleanly.
+   */
+  updateSessionOrchestration(sessionId: string, patch: OrchestrationOptions): Session | null {
+    const assignments: string[] = [];
+    const params: Array<string | null> = [];
+
+    if ('subagentModel' in patch) {
+      const normalized = normalizeOptionalModelId(patch.subagentModel);
+      assignments.push('subagent_model = ?');
+      params.push(normalized);
+      if (normalized === null && !('subagentEffort' in patch)) {
+        assignments.push('subagent_effort = ?');
+        params.push(null);
+      }
+    }
+    if ('effort' in patch) {
+      assignments.push('orchestrator_effort = ?');
+      params.push(patch.effort?.trim() || null);
+    }
+    if ('subagentEffort' in patch) {
+      assignments.push('subagent_effort = ?');
+      params.push(patch.subagentEffort?.trim() || null);
+    }
+
+    if (assignments.length > 0) {
+      assignments.push('updated_at = ?');
+      params.push(new Date().toISOString());
+      params.push(sessionId);
+      this.db.run(
+        `UPDATE sessions SET ${assignments.join(', ')} WHERE id = ? AND deleted_at IS NULL`,
+        params
+      );
+    }
+    return this.getSession(sessionId);
+  }
+
   // ========== BRANCHING METHODS ==========
 
   /**
-   * Create a branched session from a specific message
+   * Create a branched session from a specific message.
+   * Three-state semantics for `orchestration.subagentModel`:
+   * - `undefined`: inherit parent's `subagent_model`
+   * - `null`: explicitly branch into Single-model mode
+   * - string: set new subagent model
    */
   createBranchedSession(
     parentSessionId: string,
     requestedBranchPointMessageId?: string,
     model?: string,
-    title?: string
+    title?: string,
+    orchestration?: OrchestrationOptions,
   ): Session | null {
     const parentSession = this.getSession(parentSessionId);
     if (!parentSession) {
@@ -1314,27 +1412,52 @@ export class SessionDatabase {
       branchTitle = `${parentSession.title} - Branch ${branchNumber}`;
     }
 
-    // Use provided model or inherit from parent
-    const branchModel = model || parentSession.model || undefined;
+    // Three-state inheritance: undefined = inherit parent, null = explicitly Single mode, string = set new model
+    const rawBranchModel = model || parentSession.model || undefined;
+    const branchSubagentModel =
+      orchestration && 'subagentModel' in orchestration && orchestration.subagentModel !== undefined
+        ? normalizeOptionalModelId(orchestration.subagentModel)
+        : (parentSession.subagent_model ?? null);
+    const branchModel = branchSubagentModel && rawBranchModel === 'hive' ? 'opus-5-5' : rawBranchModel;
+    const branchEffort =
+      orchestration && 'effort' in orchestration && orchestration.effort !== undefined
+        ? (orchestration.effort?.trim() || null)
+        : (parentSession.orchestrator_effort ?? null);
+    const branchSubagentEffort = branchSubagentModel
+      ? (orchestration && 'subagentEffort' in orchestration && orchestration.subagentEffort !== undefined
+          ? (orchestration.subagentEffort?.trim() || null)
+          : (parentSession.subagent_effort ?? null))
+      : null;
+
+    let branchMode: Session['mode'] = parentSession.mode;
+    if (branchModel === 'hive' && !branchSubagentModel) {
+      branchMode = 'hive';
+    } else if (parentSession.mode === 'hive' && (branchModel !== 'hive' || branchSubagentModel !== null)) {
+      branchMode = 'general';
+    }
 
     try {
-      setupSessionCommands(metadataDirectory, parentSession.mode);
+      setupSessionCommands(metadataDirectory, branchMode);
       this.db.transaction(() => {
         if (managedBranchWorkspace) this.insertWorkspace(managedBranchWorkspace, now);
         this.db.run(
           `INSERT INTO sessions (
             id, title, created_at, updated_at, working_directory,
             permission_mode, mode, github_repo, model,
+            subagent_model, orchestrator_effort, subagent_effort,
             parent_session_id, branch_point_message_id, workspace_id,
             metadata_directory, branch_history_mode, inherited_message_count,
             handoff_pending, context_fidelity
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'shared', ?, 1, 'portable')`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'shared', ?, 1, 'portable')`,
           [
             id, branchTitle, now, now, branchWorkingDir,
             parentSession.permission_mode,
-            parentSession.mode,
+            branchMode,
             parentSession.github_repo || null,
             branchModel || null,
+            branchSubagentModel,
+            branchEffort,
+            branchSubagentEffort,
             parentSessionId,
             branchPointMessageId,
             branchWorkspaceId,
@@ -1404,6 +1527,7 @@ export class SessionDatabase {
           s.created_at,
           s.branch_point_message_id,
           s.model,
+          s.subagent_model,
           COALESCE(s.inherited_message_count, 0) + COUNT(m.id) as message_count
         FROM sessions s
         LEFT JOIN messages m ON s.id = m.session_id
@@ -1494,6 +1618,7 @@ export class SessionDatabase {
           s.created_at,
           s.branch_point_message_id,
           s.model,
+          s.subagent_model,
           COALESCE(s.inherited_message_count, 0) + COUNT(m.id) as message_count
         FROM sessions s
         LEFT JOIN messages m ON s.id = m.session_id

@@ -1,4 +1,5 @@
 /** Provider-neutral, portable context for branches and imported chats. */
+import { extractSubagentToolArgs, isOrchestratorSubagentTool } from '../../shared/orchestrator';
 
 export interface PortableTurn {
   role: 'user' | 'assistant';
@@ -39,8 +40,22 @@ function renderBlocks(blocks: ContentBlock[]): string {
       parts.push(block.text);
     } else if (block.type === 'tool_use') {
       const name = typeof block.name === 'string' ? block.name : 'tool';
-      toolNames.push(name);
-      parts.push(`[Tool call: ${name}; input: ${compactValue(block.input ?? {})}]`);
+      if (isOrchestratorSubagentTool(name)) {
+        const inputObj = (block.input && typeof block.input === 'object' ? block.input : {}) as Record<string, unknown>;
+        const { role, description, prompt } = extractSubagentToolArgs(inputObj);
+        const subModel = typeof block.subagentModel === 'string' ? ` via ${block.subagentModel}` : '';
+        const nested = Array.isArray(block.nestedTools) ? (block.nestedTools as Array<{ name?: string }>) : [];
+        const nestedNote = nested.length > 0 ? ` (${nested.length} nested tool(s))` : '';
+        const output = typeof inputObj.output === 'string' ? inputObj.output : typeof inputObj.result === 'string' ? inputObj.result : '';
+        toolNames.push(`subagent:${role}`);
+        parts.push(
+          `[Subagent delegation (${role}${subModel})${nestedNote}: ${description || compactValue(prompt, 300)}]` +
+          (output ? `\n[Subagent output: ${compactValue(output, 1200)}]` : '')
+        );
+      } else {
+        toolNames.push(name);
+        parts.push(`[Tool call: ${name}; input: ${compactValue(block.input ?? {})}]`);
+      }
     } else if (block.type === 'tool_result') {
       parts.push(`[Tool result: ${compactValue(block.content ?? block.result ?? '')}]`);
     } else if (block.type === 'artifact') {

@@ -13,9 +13,18 @@
 import { turnNotifications } from '../notifications';
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import { sessionDb } from "../database";
-import { buildGithubContext, getSystemPrompt, injectWorkingDirIntoAgents } from "../systemPrompt";
-import { configureProvider } from "../providers";
+import { buildGithubContext, buildOrchestratorContext, getSystemPrompt, injectWorkingDirIntoAgents } from "../systemPrompt";
+import { buildClaudeSubprocessEnv, configureProvider, resolveAnthropicAuthEnv } from "../providers";
 import { getMcpServers, toCodexMcpServers } from "../mcpServers";
+import { orchestratorMcpServer } from "../orchestrator/mcpServer";
+import { orchestratorProgress } from "../orchestrator/progressTracker";
+import {
+  extractSubagentToolArgs,
+  isOrchestratorSubagentTool,
+  normalizeEffortForProvider,
+  ORCHESTRATOR_MCP_SERVER_NAME,
+} from "../../shared/orchestrator";
+import { getModelConfig, normalizeOptionalModelId } from "../../client/config/models";
 import { getPortOwnerPid } from "../mcpCleanup";
 import { getOrCreateMcpBridge, isMcpBridgeRegistered } from "../mcpSingletonBridge";
 import { mcpClientManager } from "../mcpClientManager";
@@ -147,12 +156,16 @@ function handleReconnect(ws: ChatWebSocket, data: Record<string, unknown>): void
 // Chat message handler
 // ───────────────────────────────────────────────
 
+// Track the effort last applied to each live Claude SDK subprocess so mid-chat
+// thinking adjustments update the running query seamlessly.
+const lastClaudeEffort = new Map<string, string>();
+
 async function handleChatMessage(
   ws: ChatWebSocket,
   data: Record<string, unknown>,
   activeQueries: Map<string, unknown>
 ): Promise<void> {
-  const { content, sessionId, model, timezone, effort } = data;
+  const { content, sessionId, model, timezone, effort, subagentModel, subagentEffort } = data;
 
   if (!content || !sessionId) {
     ws.send(JSON.stringify({ type: 'error', error: 'Missing content or sessionId', sessionId }));
@@ -279,6 +292,34 @@ async function handleChatMessage(
   const modelConfig = MODEL_MAP[effectiveModelId] || MODEL_MAP[normalizeModelId()];
   const { apiModelId, provider } = modelConfig;
   const providerType = provider as ProviderType;
+
+  // Sync orchestration settings if supplied on the message (turn 1 allows setting
+  // subagentModel; subsequent turns can update effort / subagentEffort / swap subagent).
+  const requestedEffort = typeof effort === 'string' && effort.trim() ? effort.trim() : undefined;
+  const requestedSubEffort = typeof subagentEffort === 'string' && subagentEffort.trim() ? subagentEffort.trim() : undefined;
+  if (!hasPriorMessages && subagentModel !== undefined) {
+    const normalizedSub = normalizeOptionalModelId(typeof subagentModel === 'string' ? subagentModel : null);
+    if (normalizedSub !== (session.subagent_model ?? null) || requestedEffort || requestedSubEffort) {
+      const updated = sessionDb.updateSessionOrchestration(sessionId as string, {
+        subagentModel: normalizedSub,
+        ...(requestedEffort ? { effort: requestedEffort } : {}),
+        ...(normalizedSub && requestedSubEffort ? { subagentEffort: requestedSubEffort } : {}),
+      });
+      if (updated) {
+        session.subagent_model = updated.subagent_model;
+        session.orchestrator_effort = updated.orchestrator_effort;
+        session.subagent_effort = updated.subagent_effort;
+      }
+    }
+  } else if (requestedEffort && requestedEffort !== session.orchestrator_effort) {
+    sessionDb.updateSessionOrchestration(sessionId as string, { effort: requestedEffort });
+    session.orchestrator_effort = requestedEffort;
+  }
+
+  const effectiveEffort = normalizeEffortForProvider(
+    requestedEffort ?? session.orchestrator_effort,
+    providerType,
+  );
   if (isNativeProvider(providerType)) {
     // Reserve cancellation and reconnect state before asynchronous setup begins.
     sessionStreamManager.getOrCreateStream(sessionId as string);
@@ -329,6 +370,27 @@ async function handleChatMessage(
       activeQueries.delete(sessionId as string);
       // Fall through to create new stream
     } else {
+      // Apply mid-chat orchestrator thinking changes to a live Claude subprocess.
+      if (providerType === 'anthropic' && lastClaudeEffort.get(sessionId as string) !== effectiveEffort) {
+        const liveQuery = activeQueries.get(sessionId as string) as {
+          applyFlagSettings?: (settings: Record<string, unknown>) => Promise<void>;
+          setMaxThinkingTokens?: (maxThinkingTokens: number | null) => Promise<void>;
+        } | undefined;
+        const nextThinking = getClaudeThinkingOptions(apiModelId, effectiveEffort);
+        try {
+          if (nextThinking.effort && liveQuery?.applyFlagSettings) {
+            await liveQuery.applyFlagSettings({ effortLevel: nextThinking.effort });
+            lastClaudeEffort.set(sessionId as string, effectiveEffort);
+            console.log(`🧠 Updated live Claude thinking effort → ${nextThinking.effort}`);
+          } else if (nextThinking.thinking && 'budgetTokens' in nextThinking.thinking && typeof nextThinking.thinking.budgetTokens === 'number' && liveQuery?.setMaxThinkingTokens) {
+            await liveQuery.setMaxThinkingTokens(nextThinking.thinking.budgetTokens);
+            lastClaudeEffort.set(sessionId as string, effectiveEffort);
+            console.log(`🧠 Updated live Claude thinking budget → ${nextThinking.thinking.budgetTokens}`);
+          }
+        } catch (err) {
+          console.warn('⚠️ Failed to update live Claude thinking effort:', err);
+        }
+      }
       sessionStreamManager.updateWebSocket(sessionId as string, ws);
       sessionStreamManager.sendMessage(sessionId as string, messageContent);
       return;
@@ -356,7 +418,7 @@ async function handleChatMessage(
   if (providerType === 'codex') {
     await handleCodexProvider(
       ws, session, sessionId as string, promptText, workingDir,
-      effort as string | undefined,
+      effectiveEffort,
       apiModelId,
       mcpServers,
       imagePaths,
@@ -367,7 +429,7 @@ async function handleChatMessage(
   if (providerType === 'gemini') {
     const allMcpServers: Record<string, unknown> = { ...mcpServers, ...mcpClientManager.getMcpServersForSDK() };
     await bridgeOrExcludePortBoundMcps(allMcpServers);
-    await handleGeminiProvider(session, sessionId as string, promptText, workingDir, effort as string | undefined, apiModelId, allMcpServers, imagePaths);
+    await handleGeminiProvider(session, sessionId as string, promptText, workingDir, effectiveEffort, apiModelId, allMcpServers, imagePaths);
     return;
   }
 
@@ -375,7 +437,7 @@ async function handleChatMessage(
   await spawnClaudeStream(
     ws, session, sessionId as string, workingDir, messageContent,
     apiModelId, providerType, timezone as string | undefined,
-    mcpServers, activeQueries, effort as string | undefined,
+    mcpServers, activeQueries, effectiveEffort,
   );
 }
 
@@ -442,6 +504,8 @@ async function handleCodexProvider(
     sessionStreamManager.abortSession(sessionId);
   });
 
+  const isOrchestrator = !!session.subagent_model;
+
   try {
     const { runCodexStream } = await import('../providers/codex');
 
@@ -453,21 +517,44 @@ async function handleCodexProvider(
     const connectedMcpServers = mcpClientManager.getMcpServersForSDK();
     const allMcpServers: Record<string, unknown> = { ...mcpServers, ...connectedMcpServers };
     await bridgeOrExcludePortBoundMcps(allMcpServers);
+    if (isOrchestrator && session.subagent_model) {
+      allMcpServers[ORCHESTRATOR_MCP_SERVER_NAME] = await orchestratorMcpServer.getMcpServerConfig(sessionId, 'codex');
+    }
     const codexMcpServers = toCodexMcpServers(allMcpServers);
     const userConfig = loadUserConfig();
     const skillPolicy = normalizeSkillPolicy(userConfig.skills);
     const skillsConfig = buildCodexSkillConfig(await discoverUserSkills(), skillPolicy);
-    const developerInstructions = session.github_repo
+    let developerInstructions = session.github_repo
       ? buildGithubContext(session.github_repo, workingDir)
       : undefined;
+
+    if (isOrchestrator && session.subagent_model) {
+      const orchModelName = getModelConfig(normalizeModelId(session.model))?.name || model || 'Codex';
+      const subCfg = getModelConfig(session.subagent_model);
+      const subModelName = subCfg?.name || session.subagent_model;
+      const subEffort = normalizeEffortForProvider(session.subagent_effort, subCfg?.provider ?? 'anthropic');
+      const orchBlock = buildOrchestratorContext(orchModelName, subModelName, subEffort);
+      developerInstructions = developerInstructions ? `${developerInstructions}\n\n${orchBlock}` : orchBlock;
+
+      orchestratorProgress.setSink(sessionId, (toolUseId, meta, flushImmediately) => {
+        if (signal?.aborted) return;
+        store.updateSubagentMetadata(toolUseId, meta, flushImmediately);
+      });
+    }
 
     await runCodexStream(
       promptText,
       workingDir,
       (event) => {
         // Persist before publishing stable snapshots, including partial output.
-        if (event.type === 'block') store.update(event.block);
-        else if (event.type === 'input_boundary') store.inputBoundary();
+        if (event.type === 'block') {
+          const isSubTool = isOrchestrator && event.block.type === 'tool_use' && isOrchestratorSubagentTool(event.block.name);
+          if (isSubTool && event.block.type === 'tool_use') {
+            const { role, description, prompt } = extractSubagentToolArgs(event.block.input);
+            orchestratorProgress.registerProviderToolCall(sessionId, event.block.id, role, description, prompt);
+          }
+          store.update(event.block, isSubTool);
+        } else if (event.type === 'input_boundary') store.inputBoundary();
         else if (event.type === 'ask_user_question') {
           turnNotifications.question(sessionId, event.question.toolId, event.question.questions, event.question.isBlocking);
           sessionStreamManager.safeSend(sessionId, JSON.stringify({ type: event.type, sessionId, ...event.question }));
@@ -512,6 +599,8 @@ async function handleCodexProvider(
       message: error instanceof Error ? error.message : 'Codex provider error',
       persisted, sessionId,
     }));
+  } finally {
+    if (isOrchestrator) orchestratorProgress.clearSession(sessionId);
   }
 }
 
@@ -663,13 +752,24 @@ async function spawnClaudeStream(
     const workspaceDir = paths.workspace;
     const userConfig = loadUserConfig();
 
+    const isOrchestrator = !!session.subagent_model;
+    const effectiveMode = isOrchestrator && session.mode === 'hive' ? 'general' : session.mode;
+
     // Build system prompt
     const baseSystemPrompt = getSystemPrompt(
-      providerType, AGENT_REGISTRY, userConfig,
-      timezone, session.mode,
+      providerType, isOrchestrator ? undefined : AGENT_REGISTRY, userConfig,
+      timezone, effectiveMode,
       session.github_repo, workspaceDir,
     );
-    const systemPromptWithContext = `${baseSystemPrompt}
+    let orchestratorInstructions = '';
+    if (isOrchestrator && session.subagent_model) {
+      const orchModelName = getModelConfig(normalizeModelId(session.model))?.name || apiModelId;
+      const subCfg = getModelConfig(session.subagent_model);
+      const subModelName = subCfg?.name || session.subagent_model;
+      const subEffort = normalizeEffortForProvider(session.subagent_effort, subCfg?.provider ?? 'anthropic');
+      orchestratorInstructions = `\n${buildOrchestratorContext(orchModelName, subModelName, subEffort)}`;
+    }
+    const systemPromptWithContext = `${baseSystemPrompt}${orchestratorInstructions}
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 🔧 ENVIRONMENT CONTEXT
@@ -689,7 +789,9 @@ IMPORTANT: Do not modify files outside the workspace directory.
     const estimatedTokens = Math.round(promptWordCount * 1.3);
     console.log(`📏 System prompt size: ${promptWordCount} words (~${estimatedTokens} tokens)`);
 
-    const agentsWithWorkingDir = injectWorkingDirIntoAgents(AGENT_REGISTRY, workspaceDir);
+    const agentsWithWorkingDir = isOrchestrator ? undefined : injectWorkingDirIntoAgents(AGENT_REGISTRY, workspaceDir);
+    const authEnv = await resolveAnthropicAuthEnv();
+    const claudeEnv = buildClaudeSubprocessEnv(authEnv, { CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1' });
 
     let stderrOutput = '';
     // Set when the SDK CLI reports the resume target is missing. A stored
@@ -742,14 +844,19 @@ IMPORTANT: Do not modify files outside the workspace directory.
           console.log(`✅ AskUserQuestion answered (toolId: ${toolId})`);
           return { behavior: 'allow' as const, updatedInput: { ...input, answers: JSON.parse(answer) } };
         }
+        if (isOrchestrator && isOrchestratorSubagentTool(toolName) && options.toolUseID) {
+          const { role, description, prompt } = extractSubagentToolArgs(input);
+          orchestratorProgress.registerProviderToolCall(sessionId, options.toolUseID, role, description, prompt);
+        }
         return { behavior: 'allow' as const, updatedInput: input };
       },
       ...(isFirstMessage || !session.sdk_session_id ? {} : { resume: session.sdk_session_id }),
       includePartialMessages: true,
       // The CLI starts turns on its own (e.g. when background work finishes), so
       // `result` is not "done"; session_state_changed idle/running is.
-      env: { ...process.env, CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1' },
-      agents: agentsWithWorkingDir,
+      env: claudeEnv,
+      ...(agentsWithWorkingDir ? { agents: agentsWithWorkingDir } : {}),
+      ...(isOrchestrator ? { disallowedTools: ['Task', 'Agent'] } : {}),
       cwd: workspaceDir,
       settingSources: ['project'],
       stderr: (data: string) => {
@@ -772,18 +879,23 @@ IMPORTANT: Do not modify files outside the workspace directory.
     if (providerType === 'anthropic') {
       const thinkingOptions = getClaudeThinkingOptions(apiModelId, effort);
       Object.assign(queryOptions, thinkingOptions);
+      if (effort) lastClaudeEffort.set(sessionId, effort);
       console.log(`🧠 Claude thinking configured — model=${apiModelId}, effort=${thinkingOptions.effort ?? effort ?? 'high'}, mode=${thinkingOptions.thinking?.type}`);
     }
 
     // Merge MCP servers
     const connectedMcpServers = mcpClientManager.getMcpServersForSDK();
-    const allMcpServers = { ...mcpServers, ...connectedMcpServers };
+    const allMcpServers: Record<string, unknown> = { ...mcpServers, ...connectedMcpServers };
 
     // Bridge port-bound stdio MCPs through a singleton (eg rbxstudio-mcp
     // gets one shared HTTP-wrapped child for all chat sessions). Falls
     // back to exclusion if the port is held by something we don't own.
     // See PORT_BOUND_MCP_PACKAGES above for the why.
     await bridgeOrExcludePortBoundMcps(allMcpServers);
+
+    if (isOrchestrator && session.subagent_model) {
+      allMcpServers[ORCHESTRATOR_MCP_SERVER_NAME] = await orchestratorMcpServer.getMcpServerConfig(sessionId, 'anthropic');
+    }
 
     if (Object.keys(allMcpServers).length > 0) {
       queryOptions.mcpServers = allMcpServers;

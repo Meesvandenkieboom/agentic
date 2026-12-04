@@ -74,6 +74,7 @@ import { runStartupMigrations } from "./utils/configMigration";
 import { cleanupOrphanedMcpProcesses } from "./mcpCleanup";
 import { shutdownAllMcpBridges } from "./mcpSingletonBridge";
 import { shutdownMcpEndpoints } from "./mcpEndpoint";
+import { shutdownOrchestratorMcpServer } from "./orchestrator/mcpServer";
 import type { ServerWebSocket, Server as ServerType } from "bun";
 
 // Initialize startup configuration (loads env vars, sets up PostCSS)
@@ -121,7 +122,7 @@ const _mcpShutdownHandler = (signal: 'SIGINT' | 'SIGTERM') => {
   sessionStreamManager.shutdown();
   codexAppServer.stop();
   acpConnection.stop();
-  Promise.all([shutdownAllMcpBridges(), shutdownMcpEndpoints()])
+  Promise.all([shutdownAllMcpBridges(), shutdownMcpEndpoints(), shutdownOrchestratorMcpServer()])
     .catch((err) => console.error(`MCP bridge shutdown error on ${signal}:`, err))
     .finally(() => {
       clearTimeout(forceExit);

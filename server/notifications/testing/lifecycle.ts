@@ -1,7 +1,11 @@
 // Isolated end-to-end server test: real handlers, fake Codex JSONL peer, no model/network calls.
 import { mock } from 'bun:test';
 import assert from 'node:assert/strict';
-mock.module('../../providers.ts', () => ({ configureProvider: async () => {} }));
+mock.module('../../providers.ts', () => ({
+  configureProvider: async () => {},
+  resolveAnthropicAuthEnv: async () => ({}),
+  buildClaudeSubprocessEnv: (_auth: Record<string, string>, extra: Record<string, string> = {}) => ({ ...process.env, ...extra }),
+}));
 mock.module('../../mcpServers.ts', () => ({ getMcpServers: async () => ({}), toCodexMcpServers: () => ({}) }));
 const sent: string[] = [];
 globalThis.fetch = (async (url: string, init: RequestInit) => {

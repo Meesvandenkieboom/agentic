@@ -194,6 +194,19 @@ export function normalizeModelId(modelId?: string | null): string {
   return getModelConfig(candidate)?.id || getDefaultModel().id;
 }
 
+/**
+ * Normalize an optional subagent model ID.
+ * Returns null for empty/null inputs or the Anthropic-only 'hive' swarm preset
+ * so standard single-model sessions never accidentally default into Orchestrator mode.
+ */
+export function normalizeOptionalModelId(modelId?: string | null): string | null {
+  const trimmed = modelId?.trim();
+  if (!trimmed) return null;
+  const candidate = LEGACY_MODEL_ALIASES[trimmed] || trimmed;
+  if (candidate === 'hive') return null;
+  return getModelConfig(candidate)?.id ?? null;
+}
+
 /** Upgrade a saved new-chat preference once; persisted session models stay fixed. */
 export function migrateModelPreference(modelId?: string | null, alreadyMigrated = false): string {
   if (!alreadyMigrated && modelId === 'opus-5') return 'opus-5-5';
