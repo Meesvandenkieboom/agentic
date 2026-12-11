@@ -19,7 +19,33 @@ export function upsertSavedMessage(messages: Message[], saved: StoredChatMessage
   const message = restoreMessage(saved);
   const index = messages.findIndex(m => m.id === saved.id || (clientMessageId && m.id === clientMessageId));
   if (index < 0) return [...messages, message];
+  const prevMsg = messages[index];
+
+  // Defense-in-depth: preserve live nestedTools/subagent metadata on tool_use blocks
+  // if an incoming snapshot hasn't merged them yet.
+  let mergedMessage = message;
+  if (prevMsg.type === 'assistant' && message.type === 'assistant' && Array.isArray(prevMsg.content) && Array.isArray(message.content)) {
+    const prevToolById = new Map(
+      prevMsg.content.filter(b => b.type === 'tool_use').map(b => [b.id, b] as const)
+    );
+    mergedMessage = {
+      ...message,
+      content: message.content.map(block => {
+        if (block.type !== 'tool_use') return block;
+        const prev = prevToolById.get(block.id);
+        if (!prev || prev.type !== 'tool_use') return block;
+        return {
+          ...block,
+          nestedTools: block.nestedTools?.length ? block.nestedTools : prev.nestedTools,
+          subagentModel: block.subagentModel || prev.subagentModel,
+          subagentEffort: block.subagentEffort || prev.subagentEffort,
+          subagentStatus: block.subagentStatus || prev.subagentStatus,
+        };
+      }),
+    };
+  }
+
   const next = [...messages];
-  next[index] = message;
+  next[index] = mergedMessage;
   return next;
 }

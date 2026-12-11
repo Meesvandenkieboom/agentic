@@ -33,6 +33,10 @@ export interface RunCodexOptions {
   imagePaths?: string[];
   skillsConfig?: CodexSkillConfigEntry[];
   onThreadId?: (id: string) => void;
+  /** Ephemeral subagent run: on abort timeout, settle this run only instead of resetting the shared Codex App Server. */
+  ephemeral?: boolean;
+  /** When false (subagents), immediately reject interactive user-input requests instead of blocking forever. */
+  allowUserInput?: boolean;
 }
 export function buildCodexConfig(options: Pick<RunCodexOptions, 'mcpServers' | 'developerInstructions' | 'skillsConfig'>): Record<string, unknown> {
   return {
@@ -79,6 +83,7 @@ interface ActiveRun {
   settle: (error?: Error) => void;
   interrupting: boolean;
   settled: boolean;
+  allowUserInput: boolean;
   result?: boolean;
 }
 const messageOf = (value: unknown, fallback: string) => value && typeof value === 'object' && 'message' in value && typeof value.message === 'string' ? value.message : fallback;
@@ -108,6 +113,7 @@ export class CodexSessions {
     const run: ActiveRun = {
       sessionId: opts.sessionId, threadId: null, turnId: null, emit,
       blocks: new Map(), questions: new Map(), inputs: new Map(), resolvedQuestions: new Set(), interrupting: false, settled: false,
+      allowUserInput: opts.allowUserInput !== false,
       settle: error => { if (finished) return; finished = true; run.settled = true; if (error) rejectDone(error); else resolveDone(); },
     };
     this.runs.set(opts.sessionId, run);
@@ -115,6 +121,12 @@ export class CodexSessions {
       if (!run.turnId || !run.threadId || run.interrupting || finished) return;
       run.interrupting = true;
       stopTimer = setTimeout(() => {
+        if (opts.ephemeral) {
+          // Never kill the shared App Server for a stuck ephemeral subagent run.
+          run.result = false;
+          run.settle(new Error('Subagent turn cancelled (timed out waiting for Codex interrupt).'));
+          return;
+        }
         // Unsubscribing only detaches events; it cannot stop an unresponsive turn.
         // Reset the managed runtime so every affected chat gets an explicit failure.
         this.app.stop(new Error('Codex did not finish stopping. Its runtime was reset; send a new message to resume the saved conversation.'));
@@ -213,6 +225,10 @@ export class CodexSessions {
     const run = [...this.runs.values()].find(run => run.threadId === request.params.threadId);
     if (!run || run.settled || request.params.turnId !== run.turnId || request.method !== 'item/tool/requestUserInput') {
       this.app.respondError(request.id, 'This request is not supported by the active Agentic session.'); return;
+    }
+    if (!run.allowUserInput) {
+      this.app.respondError(request.id, 'User input is unavailable in subagent mode; proceed with best-effort assumptions or report blockers to the orchestrator.');
+      return;
     }
     const questions = request.params.questions as CodexQuestion['questions'];
     if (!Array.isArray(questions) || !questions.length || questions.some(q => !q || typeof q.id !== 'string' || typeof q.question !== 'string')) { this.app.respondError(request.id, 'Invalid question request.'); return; }

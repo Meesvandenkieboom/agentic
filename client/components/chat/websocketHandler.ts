@@ -17,6 +17,7 @@ import type { PendingQuestionData } from '../question/QuestionInput';
 import { useArtifactPanel } from '../../hooks/useArtifactPanel';
 import { restoreMessage, upsertSavedMessage } from '../../utils/storedMessages';
 import { isArtifactType } from '../artifact/types';
+import { isOrchestratorSubagentTool } from '../../../shared/orchestrator';
 
 export interface WebSocketHandlerDeps {
   currentSessionIdRef: React.RefObject<string | null>;
@@ -332,9 +333,34 @@ function handleThinkingDelta(message: Record<string, any>, applyUpdate: (u: (p: 
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function handleToolUse(message: Record<string, any>, applyUpdateSync: (u: (p: Message[]) => Message[]) => void) {
-  if (!('toolId' in message && 'toolName' in message && 'toolInput' in message)) return;
+  if (!('toolId' in message)) return;
 
   const toolId = message.toolId as string;
+  const subagentPatch: Record<string, unknown> = {};
+  if (typeof message.subagentModel === 'string') subagentPatch.subagentModel = message.subagentModel;
+  if (typeof message.subagentEffort === 'string') subagentPatch.subagentEffort = message.subagentEffort;
+  if (typeof message.subagentStatus === 'string') subagentPatch.subagentStatus = message.subagentStatus;
+  if (Array.isArray(message.nestedTools)) subagentPatch.nestedTools = message.nestedTools;
+
+  // In-place orchestrator subagent progress update (no toolName/toolInput required)
+  if (!('toolName' in message && 'toolInput' in message)) {
+    if (Object.keys(subagentPatch).length === 0) return;
+    applyUpdateSync(prev => {
+      for (let m = prev.length - 1; m >= 0; m--) {
+        const msg = prev[m];
+        if (msg.type !== 'assistant' || !Array.isArray(msg.content)) continue;
+        const idx = msg.content.findIndex(b => b.type === 'tool_use' && b.id === toolId);
+        if (idx < 0) continue;
+        const existing = msg.content[idx];
+        if (existing.type !== 'tool_use') continue;
+        const content = msg.content.map((b, i) => i === idx ? { ...existing, ...subagentPatch } : b);
+        return [...prev.slice(0, m), { ...msg, content }, ...prev.slice(m + 1)];
+      }
+      return prev;
+    });
+    return;
+  }
+
   const toolName = message.toolName as string;
   const toolInput = message.toolInput as Record<string, unknown>;
   const parentToolUseId = message.parentToolUseId as string | undefined;
@@ -343,7 +369,8 @@ function handleToolUse(message: Record<string, any>, applyUpdateSync: (u: (p: Me
     const last = prev[prev.length - 1];
     const toolBlock = {
       type: 'tool_use' as const, id: toolId, name: toolName, input: toolInput,
-      ...(toolName === 'Task' || toolName === 'Agent' ? { nestedTools: [] } : {}),
+      ...(toolName === 'Task' || toolName === 'Agent' || isOrchestratorSubagentTool(toolName) ? { nestedTools: [] } : {}),
+      ...subagentPatch,
     };
 
     if (parentToolUseId) {
@@ -363,7 +390,14 @@ function handleToolUse(message: Record<string, any>, applyUpdateSync: (u: (p: Me
 
     if (last && last.type === 'assistant') {
       const blocks = Array.isArray(last.content) ? last.content : [];
-      if (blocks.some(b => b.type === 'tool_use' && b.id === toolId)) return prev;
+      const existingIdx = blocks.findIndex(b => b.type === 'tool_use' && b.id === toolId);
+      if (existingIdx >= 0) {
+        if (Object.keys(subagentPatch).length === 0) return prev;
+        const existing = blocks[existingIdx];
+        if (existing.type !== 'tool_use') return prev;
+        const updatedBlocks = blocks.map((b, i) => i === existingIdx ? { ...existing, ...subagentPatch } : b);
+        return [...prev.slice(0, -1), { ...last, content: updatedBlocks }];
+      }
       return [...prev.slice(0, -1), { ...last, content: [...blocks, toolBlock] }];
     }
 

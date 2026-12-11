@@ -169,8 +169,21 @@ export async function getMcpServers(provider: ProviderType, _modelId?: string): 
  * streamable-HTTP servers use `url` (+ optional static `http_headers`).
  */
 type CodexMcpServerConfig =
-  | { command: string; args?: string[]; env?: Record<string, string> }
-  | { url: string; http_headers?: Record<string, string> };
+  | {
+      command: string;
+      args?: string[];
+      env?: Record<string, string>;
+      tool_timeout_sec?: number;
+      startup_timeout_sec?: number;
+      supports_parallel_tool_calls?: boolean;
+    }
+  | {
+      url: string;
+      http_headers?: Record<string, string>;
+      tool_timeout_sec?: number;
+      startup_timeout_sec?: number;
+      supports_parallel_tool_calls?: boolean;
+    };
 
 /**
  * Convert Agentic's internal MCP server map into the shape the Codex CLI
@@ -198,6 +211,9 @@ export function toCodexMcpServers(
       out[id] = {
         url: cfg.url,
         ...(headers && Object.keys(headers).length > 0 ? { http_headers: headers } : {}),
+        ...(typeof cfg.tool_timeout_sec === 'number' ? { tool_timeout_sec: cfg.tool_timeout_sec } : {}),
+        ...(typeof cfg.startup_timeout_sec === 'number' ? { startup_timeout_sec: cfg.startup_timeout_sec } : {}),
+        ...(typeof cfg.supports_parallel_tool_calls === 'boolean' ? { supports_parallel_tool_calls: cfg.supports_parallel_tool_calls } : {}),
       };
     } else if (cfg.type === 'stdio' && typeof cfg.command === 'string') {
       const args = cfg.args as string[] | undefined;
@@ -206,6 +222,9 @@ export function toCodexMcpServers(
         command: cfg.command,
         ...(args && args.length > 0 ? { args } : {}),
         ...(env && Object.keys(env).length > 0 ? { env } : {}),
+        ...(typeof cfg.tool_timeout_sec === 'number' ? { tool_timeout_sec: cfg.tool_timeout_sec } : {}),
+        ...(typeof cfg.startup_timeout_sec === 'number' ? { startup_timeout_sec: cfg.startup_timeout_sec } : {}),
+        ...(typeof cfg.supports_parallel_tool_calls === 'boolean' ? { supports_parallel_tool_calls: cfg.supports_parallel_tool_calls } : {}),
       };
     }
   }

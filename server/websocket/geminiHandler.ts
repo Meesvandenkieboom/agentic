@@ -1,9 +1,18 @@
+import { getModelConfig, normalizeModelId } from '../../client/config/models';
+import {
+  extractSubagentToolArgs,
+  isOrchestratorSubagentTool,
+  normalizeEffortForProvider,
+  ORCHESTRATOR_MCP_SERVER_NAME,
+} from '../../shared/orchestrator';
 import { turnNotifications } from '../notifications';
 import { sessionDb } from '../database';
 import { sessionStreamManager } from '../sessionStreamManager';
-import { buildGithubContext } from '../systemPrompt';
+import { buildGithubContext, buildOrchestratorContext } from '../systemPrompt';
 import { CodexMessageStore } from '../codex/messageStore';
 import { geminiSessions, toAcpMcpServers } from '../providers/gemini';
+import { orchestratorMcpServer } from '../orchestrator/mcpServer';
+import { orchestratorProgress } from '../orchestrator/progressTracker';
 
 /** Same persistence and event flow as the Codex path; Gemini events use the Codex shapes. */
 export async function handleGeminiProvider(
@@ -25,11 +34,37 @@ export async function handleGeminiProvider(
     sessionStreamManager.abortSession(sessionId);
   });
 
+  const isOrchestrator = !!session.subagent_model;
+  const effectiveMcpServers: Record<string, unknown> = { ...mcpServers };
+  let developerInstructions = session.github_repo ? buildGithubContext(session.github_repo, workingDir) : undefined;
+
+  if (isOrchestrator && session.subagent_model) {
+    effectiveMcpServers[ORCHESTRATOR_MCP_SERVER_NAME] = await orchestratorMcpServer.getMcpServerConfig(sessionId, 'gemini');
+    const orchModelName = getModelConfig(normalizeModelId(session.model))?.name || model;
+    const subCfg = getModelConfig(session.subagent_model);
+    const subModelName = subCfg?.name || session.subagent_model;
+    const subEffort = normalizeEffortForProvider(session.subagent_effort, subCfg?.provider ?? 'anthropic');
+    const orchBlock = buildOrchestratorContext(orchModelName, subModelName, subEffort);
+    developerInstructions = developerInstructions ? `${developerInstructions}\n\n${orchBlock}` : orchBlock;
+
+    orchestratorProgress.setSink(sessionId, (toolUseId, meta, flushImmediately) => {
+      if (signal?.aborted) return;
+      store.updateSubagentMetadata(toolUseId, meta, flushImmediately);
+    });
+  }
+
   try {
     await geminiSessions.run(promptText, workingDir, event => {
-      if (event.type === 'block') store.update(event.block);
-      else if (event.type === 'input_boundary') store.inputBoundary();
-      else {
+      if (event.type === 'block') {
+        const isSubTool = isOrchestrator && event.block.type === 'tool_use' && isOrchestratorSubagentTool(event.block.name);
+        if (isSubTool && event.block.type === 'tool_use') {
+          const { role, description, prompt } = extractSubagentToolArgs(event.block.input);
+          orchestratorProgress.registerProviderToolCall(sessionId, event.block.id, role, description, prompt);
+        }
+        store.update(event.block, isSubTool);
+      } else if (event.type === 'input_boundary') {
+        store.inputBoundary();
+      } else {
         if (event.type === 'result') {
           store.flush();
           if (event.success && !signal?.aborted) turnNotifications.finish(sessionId, 'finished');
@@ -43,8 +78,8 @@ export async function handleGeminiProvider(
       signal,
       model,
       effort,
-      mcpServers: toAcpMcpServers(mcpServers),
-      developerInstructions: session.github_repo ? buildGithubContext(session.github_repo, workingDir) : undefined,
+      mcpServers: toAcpMcpServers(effectiveMcpServers),
+      developerInstructions,
       imagePaths,
       onSessionId: id => sessionDb.updateSdkSessionId(sessionId, id),
     });
@@ -61,5 +96,7 @@ export async function handleGeminiProvider(
       persisted = true;
     } catch (saveError) { console.error('Could not save partial Gemini output:', saveError); }
     send({ type: 'error', message, persisted });
+  } finally {
+    if (isOrchestrator) orchestratorProgress.clearSession(sessionId);
   }
 }

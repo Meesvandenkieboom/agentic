@@ -6,7 +6,7 @@
  */
 
 import React, { useEffect, useRef, useState } from 'react';
-import { Brain, ChevronDown, Check } from 'lucide-react';
+import { Brain, Bot, ChevronDown, Check } from 'lucide-react';
 import type { ProviderType } from '../../config/models';
 
 export type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
@@ -66,9 +66,23 @@ interface ReasoningEffortSelectorProps {
   provider?: ProviderType;
   /** When true, renders the button with the NewChatWelcome styling. */
   welcomeStyle?: boolean;
+  /** Optional prefix when both orchestrator and subagent thinking selectors are shown. */
+  labelPrefix?: string;
+  /** Optional icon variant ('brain' default, 'bot' for subagent). */
+  icon?: 'brain' | 'bot';
+  /** Optional model name shown in the dropdown header. */
+  modelLabel?: string;
 }
 
-export function ReasoningEffortSelector({ effort, onChange, provider = 'anthropic', welcomeStyle = false }: ReasoningEffortSelectorProps) {
+export function ReasoningEffortSelector({
+  effort,
+  onChange,
+  provider = 'anthropic',
+  welcomeStyle = false,
+  labelPrefix,
+  icon = 'brain',
+  modelLabel,
+}: ReasoningEffortSelectorProps) {
   const [isOpen, setIsOpen] = useState(false);
   const wrapperRef = useRef<HTMLDivElement>(null);
 
@@ -97,22 +111,24 @@ export function ReasoningEffortSelector({ effort, onChange, provider = 'anthropi
         onClick={() => setIsOpen(v => !v)}
         type="button"
         className={buttonClass}
-        title={`Reasoning effort: ${current.label}`}
+        title={`${labelPrefix ? `${labelPrefix} reasoning effort` : 'Reasoning effort'}: ${current.label}${modelLabel ? ` (${modelLabel})` : ''}`}
         style={{
           fontSize: '0.75rem',
           fontWeight: 500,
           padding: '0.375rem 0.625rem',
         }}
       >
-        <Brain size={14} />
+        {icon === 'bot' ? <Bot size={14} className="text-indigo-300" /> : <Brain size={14} />}
+        {labelPrefix && <span className="text-gray-400 font-normal">{labelPrefix}:</span>}
         <span>{current.label}</span>
         <ChevronDown size={12} className={`transition-transform ${isOpen ? 'rotate-180' : ''}`} />
       </button>
 
       {isOpen && (
-        <div className="absolute bottom-full left-0 mb-2 w-56 bg-[#1a1c1e] border border-white/10 rounded-lg shadow-lg overflow-hidden z-50">
-          <div className="px-3 py-2 text-[11px] uppercase tracking-wide text-gray-500 border-b border-white/5">
-            Reasoning Effort
+        <div className="absolute bottom-full left-0 mb-2 w-60 bg-[#1a1c1e] border border-white/10 rounded-lg shadow-lg overflow-hidden z-50">
+          <div className="px-3 py-2 text-[11px] uppercase tracking-wide text-gray-500 border-b border-white/5 flex items-center justify-between gap-2">
+            <span>{labelPrefix ? `${labelPrefix} Thinking` : 'Reasoning Effort'}</span>
+            {modelLabel && <span className="normal-case text-[10px] text-gray-400 truncate">{modelLabel}</span>}
           </div>
           {options.map((opt, index) => {
             const isSelected = opt.id === effort;

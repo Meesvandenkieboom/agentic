@@ -47,6 +47,9 @@ export interface Session {
   branch_history_mode?: 'copied' | 'shared';
   context_fidelity?: 'native' | 'portable' | 'display';
   model?: string; // Model selection per chat
+  subagent_model?: string | null; // Optional cross-provider subagent model
+  orchestrator_effort?: string | null;
+  subagent_effort?: string | null;
 }
 
 export interface SessionMessage {
@@ -130,7 +133,14 @@ export function useSessionAPI() {
   /**
    * Create a new session
    */
-  const createSession = useCallback(async (title?: string, mode?: 'general' | 'coder' | 'intense-research' | 'spark' | 'hive', githubRepo?: string, workingDirectory?: string, model?: string): Promise<Session | null> => {
+  const createSession = useCallback(async (
+    title?: string,
+    mode?: 'general' | 'coder' | 'intense-research' | 'spark' | 'hive',
+    githubRepo?: string,
+    workingDirectory?: string,
+    model?: string,
+    orchestration?: { subagentModel?: string | null; effort?: string | null; subagentEffort?: string | null },
+  ): Promise<Session | null> => {
     setIsLoading(true);
     setError(null);
 
@@ -140,7 +150,16 @@ export function useSessionAPI() {
         headers: {
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ title: title || 'New Chat', mode: mode || 'general', githubRepo, workingDirectory, model }),
+        body: JSON.stringify({
+          title: title || 'New Chat',
+          mode: mode || 'general',
+          githubRepo,
+          workingDirectory,
+          model,
+          ...(orchestration?.subagentModel !== undefined ? { subagentModel: orchestration.subagentModel } : {}),
+          ...(orchestration?.effort !== undefined ? { effort: orchestration.effort } : {}),
+          ...(orchestration?.subagentEffort !== undefined ? { subagentEffort: orchestration.subagentEffort } : {}),
+        }),
       });
 
       if (!response.ok) {

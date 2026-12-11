@@ -6,8 +6,10 @@
  */
 
 import React, { useState, useEffect } from 'react';
-import { X, Github, Search, Loader2, Lock, Globe, Plus, ExternalLink } from 'lucide-react';
+import { X, Github, Building2, Search, Loader2, Lock, Globe, Plus, ExternalLink } from 'lucide-react';
 import { toast } from '../../utils/toast';
+
+type RepoSource = 'github' | 'enterprise';
 
 interface GitHubRepo {
   id: number;
@@ -31,43 +33,36 @@ interface GitHubRepoSelectorProps {
 }
 
 export function GitHubRepoSelector({ sessionId, onSelect, onClose }: GitHubRepoSelectorProps) {
-  const [repos, setRepos] = useState<GitHubRepo[]>([]);
+  const [reposBySource, setReposBySource] = useState<Partial<Record<RepoSource, GitHubRepo[]>>>({});
   const [isLoading, setIsLoading] = useState(true);
-  const [isConnected, setIsConnected] = useState(false);
+  const [isLoadingRepos, setIsLoadingRepos] = useState(false);
+  const [isGithubConnected, setIsGithubConnected] = useState(false);
+  const [enterpriseHost, setEnterpriseHost] = useState<string | null>(null);
+  const [activeSource, setActiveSource] = useState<RepoSource>('github');
   const [searchQuery, setSearchQuery] = useState('');
   const [isCloning, setIsCloning] = useState(false);
   const [selectedRepo, setSelectedRepo] = useState<GitHubRepo | null>(null);
 
-  // Check GitHub connection and fetch repos on mount
+  const isEnterpriseConnected = !!enterpriseHost;
+  const isActiveConnected = activeSource === 'enterprise' ? isEnterpriseConnected : isGithubConnected;
+  const repos = reposBySource[activeSource] || [];
+
+  // Check GitHub.com and GitHub Enterprise connections on mount
   useEffect(() => {
-    checkGitHubStatus();
+    void checkGitHubStatus();
   }, []);
 
-  const checkGitHubStatus = async () => {
+  const fetchRepos = async (source: RepoSource) => {
+    setIsLoadingRepos(true);
     try {
-      const response = await fetch('/api/github/status');
-      const data = await response.json();
-
-      if (data.connected) {
-        setIsConnected(true);
-        fetchRepos();
-      } else {
-        setIsConnected(false);
-        setIsLoading(false);
-      }
-    } catch (error) {
-      console.error('Failed to check GitHub status:', error);
-      setIsLoading(false);
-    }
-  };
-
-  const fetchRepos = async () => {
-    try {
-      const response = await fetch('/api/github/repos?per_page=100&sort=updated');
+      const query = source === 'enterprise'
+        ? '/api/github/repos?source=enterprise&per_page=100&sort=updated'
+        : '/api/github/repos?per_page=100&sort=updated';
+      const response = await fetch(query);
       const data = await response.json();
 
       if (data.success) {
-        setRepos(data.repos);
+        setReposBySource(prev => ({ ...prev, [source]: data.repos }));
       } else {
         toast.error('Failed to fetch repositories');
       }
@@ -75,7 +70,42 @@ export function GitHubRepoSelector({ sessionId, onSelect, onClose }: GitHubRepoS
       console.error('Failed to fetch repos:', error);
       toast.error('Failed to fetch repositories');
     } finally {
+      setIsLoadingRepos(false);
+    }
+  };
+
+  const checkGitHubStatus = async () => {
+    try {
+      const [ghRes, entRes] = await Promise.all([
+        fetch('/api/github/status').then(r => r.json()).catch(() => ({ connected: false })),
+        fetch('/api/github/enterprise/status').then(r => r.json()).catch(() => ({ connected: false })),
+      ]);
+
+      const ghConnected = !!ghRes?.connected;
+      const entHost = entRes?.connected && typeof entRes.host === 'string' ? entRes.host : null;
+
+      setIsGithubConnected(ghConnected);
+      setEnterpriseHost(entHost);
+
+      const initialSource: RepoSource = ghConnected ? 'github' : entHost ? 'enterprise' : 'github';
+      setActiveSource(initialSource);
+
+      if (ghConnected || entHost) {
+        await fetchRepos(initialSource);
+      }
+    } catch (error) {
+      console.error('Failed to check GitHub status:', error);
+    } finally {
       setIsLoading(false);
+    }
+  };
+
+  const handleSwitchSource = (source: RepoSource) => {
+    if (source === activeSource) return;
+    setActiveSource(source);
+    const connected = source === 'enterprise' ? isEnterpriseConnected : isGithubConnected;
+    if (connected && !reposBySource[source]) {
+      void fetchRepos(source);
     }
   };
 
@@ -145,6 +175,13 @@ export function GitHubRepoSelector({ sessionId, onSelect, onClose }: GitHubRepoS
     (repo.description?.toLowerCase().includes(searchQuery.toLowerCase()))
   );
 
+  const newRepoUrl = activeSource === 'enterprise' && enterpriseHost
+    ? `https://${enterpriseHost}/new`
+    : 'https://github.com/new';
+  const newRepoLabel = activeSource === 'enterprise' && enterpriseHost
+    ? `Create a new repository on ${enterpriseHost}`
+    : 'Create a new repository on GitHub';
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
       <div className="relative w-full max-w-2xl max-h-[80vh] bg-[#1a1c1e] border border-white/10 rounded-xl shadow-2xl overflow-hidden flex flex-col">
@@ -162,19 +199,49 @@ export function GitHubRepoSelector({ sessionId, onSelect, onClose }: GitHubRepoS
           </button>
         </div>
 
+        {/* Account switcher (only shown when GitHub Enterprise is connected) */}
+        {!isLoading && isEnterpriseConnected && (
+          <div className="px-4 pt-3 pb-1 border-b border-white/5 flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => handleSwitchSource('github')}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+                activeSource === 'github'
+                  ? 'bg-white/10 text-white'
+                  : 'text-gray-400 hover:text-gray-200 hover:bg-white/5'
+              }`}
+            >
+              <Github size={14} />
+              GitHub.com
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSwitchSource('enterprise')}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+                activeSource === 'enterprise'
+                  ? 'bg-white/10 text-white'
+                  : 'text-gray-400 hover:text-gray-200 hover:bg-white/5'
+              }`}
+            >
+              <Building2 size={14} className={activeSource === 'enterprise' ? 'text-blue-400' : ''} />
+              <span>{enterpriseHost}</span>
+            </button>
+          </div>
+        )}
+
         {/* Content */}
         <div className="flex-1 overflow-hidden flex flex-col">
           {isLoading ? (
             <div className="flex-1 flex items-center justify-center">
               <Loader2 size={32} className="animate-spin text-gray-400" />
             </div>
-          ) : !isConnected ? (
+          ) : !isActiveConnected ? (
             /* Not connected state */
             <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
               <Github size={48} className="text-gray-500 mb-4" />
               <h3 className="text-lg font-medium text-gray-200 mb-2">Connect to GitHub</h3>
               <p className="text-gray-400 mb-6 max-w-md">
-                Connect your GitHub account to select repositories for your chat sessions.
+                Connect your GitHub account to select repositories for your chat sessions, or connect GitHub Enterprise in Settings → GitHub → Account.
               </p>
               <button
                 onClick={handleConnect}
@@ -203,7 +270,11 @@ export function GitHubRepoSelector({ sessionId, onSelect, onClose }: GitHubRepoS
 
               {/* Repo list */}
               <div className="flex-1 overflow-y-auto p-2">
-                {filteredRepos.length === 0 ? (
+                {isLoadingRepos && repos.length === 0 ? (
+                  <div className="flex items-center justify-center py-12">
+                    <Loader2 size={24} className="animate-spin text-gray-400" />
+                  </div>
+                ) : filteredRepos.length === 0 ? (
                   <div className="text-center py-8 text-gray-400">
                     {searchQuery ? 'No repositories match your search' : 'No repositories found'}
                   </div>
@@ -211,7 +282,7 @@ export function GitHubRepoSelector({ sessionId, onSelect, onClose }: GitHubRepoS
                   <div className="space-y-1">
                     {filteredRepos.map((repo) => (
                       <button
-                        key={repo.id}
+                        key={`${activeSource}-${repo.id}`}
                         onClick={() => handleSelectRepo(repo)}
                         disabled={isCloning}
                         className={`w-full flex items-start gap-3 p-3 rounded-lg text-left transition-colors ${
@@ -256,13 +327,13 @@ export function GitHubRepoSelector({ sessionId, onSelect, onClose }: GitHubRepoS
               {/* Footer - Create new repo option */}
               <div className="p-4 border-t border-white/5">
                 <a
-                  href="https://github.com/new"
+                  href={newRepoUrl}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="flex items-center gap-2 text-sm text-gray-400 hover:text-gray-200 transition-colors"
                 >
                   <Plus size={16} />
-                  Create a new repository on GitHub
+                  {newRepoLabel}
                   <ExternalLink size={14} />
                 </a>
               </div>

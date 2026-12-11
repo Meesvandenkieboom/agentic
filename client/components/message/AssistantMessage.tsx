@@ -33,6 +33,7 @@ import { MermaidDiagram } from './MermaidDiagram';
 import { ArtifactCard } from './ArtifactCard';
 import { Shield, GitBranch } from 'lucide-react';
 import { showError } from '../../utils/errorMessages';
+import { extractSubagentToolArgs, isOrchestratorSubagentTool } from '../../../shared/orchestrator';
 import { AskUserQuestionComponent } from '../question/AskUserQuestionComponent';
 import { dispatchBranchFromMessage } from '../../utils/branchEvents';
 
@@ -561,7 +562,10 @@ function TaskToolComponent({ toolUse }: { toolUse: ToolUseBlock }) {
   const [error, setError] = useState<Error | null>(null);
 
   // Defensive data access
-  let input: Record<string, unknown> | undefined, nestedToolsCount: number | undefined, agentName, gradientClass;
+  let input: Record<string, unknown> | undefined, nestedToolsCount: number | undefined, agentName: string | undefined, gradientClass: string | undefined;
+  let taskDescription = '';
+  let taskPrompt = '';
+  let statusSummary = 'Running...';
 
   try {
     input = toolUse.input || {};
@@ -582,7 +586,32 @@ function TaskToolComponent({ toolUse }: { toolUse: ToolUseBlock }) {
       }
     };
 
-    agentName = String(input.subagent_type || 'Unknown Agent');
+    const isOrchSub = isOrchestratorSubagentTool(toolUse.name);
+    if (isOrchSub) {
+      const args = extractSubagentToolArgs(input);
+      agentName = args.role;
+      taskDescription = args.description;
+      taskPrompt = args.prompt;
+    } else {
+      agentName = String(input.subagent_type || 'Unknown Agent');
+      taskDescription = typeof input.description === 'string' ? input.description : '';
+      taskPrompt = typeof input.prompt === 'string' ? input.prompt : '';
+    }
+
+    const rawStatus = toolUse.subagentStatus || (typeof input.status === 'string' ? input.status : undefined);
+    const toolsText = nestedToolsCount > 0 ? `Used ${nestedToolsCount} tool${nestedToolsCount !== 1 ? 's' : ''}` : '';
+    if (rawStatus === 'completed') {
+      statusSummary = toolsText ? `Completed · ${toolsText}` : 'Completed';
+    } else if (rawStatus === 'failed') {
+      statusSummary = toolsText ? `Failed · ${toolsText}` : 'Failed';
+    } else if (rawStatus === 'cancelled') {
+      statusSummary = toolsText ? `Cancelled · ${toolsText}` : 'Cancelled';
+    } else if (toolsText) {
+      statusSummary = toolsText;
+    } else {
+      statusSummary = 'Running...';
+    }
+
     gradientClass = getAgentGradientClass(toolUse.id || 'default');
   } catch (e) {
     setError(e as Error);
@@ -617,9 +646,15 @@ function TaskToolComponent({ toolUse }: { toolUse: ToolUseBlock }) {
             <path d="M9 12.75h6a.75.75 0 0 1 .75.75v1.5a.75.75 0 0 1-.75.75H9a.75.75 0 0 1-.75-.75v-1.5a.75.75 0 0 1 .75-.75z" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round"/>
           </svg>
           <span className={`text-sm leading-6 ${gradientClass}`}>{agentName}</span>
+          {toolUse.subagentModel && (
+            <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-indigo-500/15 text-indigo-300 border border-indigo-400/25 shrink-0">
+              {toolUse.subagentModel}
+              {toolUse.subagentEffort ? ` · ${toolUse.subagentEffort}` : ''}
+            </span>
+          )}
           <div className="bg-gray-700 shrink-0 min-h-4 w-[1px] h-4" role="separator" aria-orientation="vertical" />
           <span className="flex-1 min-w-0 text-xs truncate text-white/60">
-            {nestedToolsCount && nestedToolsCount > 0 ? `Used ${nestedToolsCount} tool${nestedToolsCount !== 1 ? 's' : ''}` : 'Running...'}
+            {statusSummary}
           </span>
         </div>
         <div className="flex gap-1 items-center whitespace-nowrap">
@@ -648,24 +683,24 @@ function TaskToolComponent({ toolUse }: { toolUse: ToolUseBlock }) {
             try {
               return (
                 <>
-                  {input?.subagent_type && (
+                  {agentName && (
                     <div>
                       <span className="text-xs font-semibold text-white/60">Agent Type:</span>
-                      <div className="text-sm mt-1">{String(input.subagent_type)}</div>
+                      <div className="text-sm mt-1">{agentName}</div>
                     </div>
                   )}
-                  {input?.description && (
+                  {taskDescription && (
                     <div>
                       <span className="text-xs font-semibold text-white/60">Task Description:</span>
-                      <div className="text-sm mt-1">{String(input.description)}</div>
+                      <div className="text-sm mt-1">{taskDescription}</div>
                     </div>
                   )}
-                  {input?.prompt && (
+                  {taskPrompt && (
                     <div>
                       <span className="text-xs font-semibold text-white/60">Task Prompt:</span>
                       <div className="text-sm mt-1 max-h-32 overflow-y-auto bg-white/60 dark:bg-black/20 p-2 rounded whitespace-pre-wrap break-words">
-                        {String(input.prompt).substring(0, 5000)}
-                        {String(input.prompt).length > 5000 && (
+                        {taskPrompt.substring(0, 5000)}
+                        {taskPrompt.length > 5000 && (
                           <span className="text-xs text-white/40"> (truncated)</span>
                         )}
                       </div>
@@ -1539,6 +1574,11 @@ function ToolUseComponent({ toolUse }: { toolUse: ToolUseBlock }) {
   // Use ExitPlanModeComponent for ExitPlanMode tool
   if (toolUse.name === 'ExitPlanMode') {
     return <ExitPlanModeComponent toolUse={toolUse} />;
+  }
+
+  // Render cross-provider Orchestrator subagent calls with TaskToolComponent before generic MCP fallback
+  if (isOrchestratorSubagentTool(toolUse.name)) {
+    return <TaskToolComponent toolUse={toolUse} />;
   }
 
   // Use McpToolComponent for MCP tools (e.g., mcp__web-search-prime__search)
