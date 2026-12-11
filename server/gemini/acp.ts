@@ -1,7 +1,8 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { createInterface } from 'node:readline';
+import { createInterface, type Interface } from 'node:readline';
 
 export type RpcId = string | number;
 export interface AcpNotification { method: string; params: Record<string, unknown> }
@@ -18,6 +19,7 @@ export function getAgyCommand(): string {
 /** One `agy acp` stdio connection scoped to a single workspace `cwd`. */
 export class AcpConnection {
   private child: ChildProcessWithoutNullStreams | null = null;
+  private lines: Interface | null = null;
   private starting: Promise<void> | null = null;
   private sequence = 0;
   private pending = new Map<RpcId, { resolve: (value: unknown) => void; reject: (error: Error) => void; timer?: ReturnType<typeof setTimeout> }>();
@@ -45,15 +47,31 @@ export class AcpConnection {
   }
 
   private async launch(): Promise<void> {
+    if (this.cwd && !existsSync(this.cwd)) {
+      throw new Error(`Working directory does not exist: ${this.cwd}`);
+    }
     const [bin, ...args] = this.command();
-    const child = spawn(bin, args, { stdio: 'pipe', windowsHide: true, ...(this.cwd ? { cwd: this.cwd } : {}) });
+    const spawnEnv = this.cwd && process.platform !== 'win32'
+      ? { ...process.env, PWD: this.cwd }
+      : undefined;
+    const child = spawn(bin, args, {
+      stdio: 'pipe',
+      windowsHide: true,
+      ...(this.cwd ? { cwd: this.cwd } : {}),
+      ...(spawnEnv ? { env: spawnEnv } : {}),
+    });
     this.child = child;
     const lines = createInterface({ input: child.stdout });
+    this.lines = lines;
     child.stderr.resume();
     child.stdin.on('error', () => this.fail(child, new Error('Lost the connection to Gemini (agy).')));
-    child.on('error', () => this.fail(child, new Error('Could not start agy. Install the Antigravity CLI: https://antigravity.google/docs/getting-started')));
+    child.on('error', () => {
+      const message = this.cwd && !existsSync(this.cwd)
+        ? `Working directory does not exist: ${this.cwd}`
+        : 'Could not start agy. Install the Antigravity CLI: https://antigravity.google/docs/getting-started';
+      this.fail(child, new Error(message));
+    });
     child.on('exit', (code, signal) => {
-      lines.close();
       this.fail(child, new Error(`Gemini (agy) exited (${signal ?? code ?? 'unknown'}). Send a message to resume the saved conversation.`));
     });
     lines.on('line', line => {
@@ -121,6 +139,9 @@ export class AcpConnection {
     if (this.child !== child) return;
     this.child = null;
     this.starting = null;
+    this.lines?.close();
+    this.lines = null;
+    child.stdin.destroy();
     for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(error); }
     this.pending.clear();
     for (const listener of this.disconnects) listener(error);

@@ -501,6 +501,7 @@ function handleSpecialCommands(ws: ChatWebSocket, trimmedPrompt: string, session
       console.log('🛑 Aborted existing SDK subprocess for clean start');
       sessionStreamManager.cleanupSession(sessionId, 'clear_command');
     }
+    geminiSessions.closeSession(sessionId);
 
     ws.send(JSON.stringify({
       type: 'assistant_message',

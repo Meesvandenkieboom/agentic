@@ -116,12 +116,12 @@ export async function handleSessionRoutes(
     const sessionId = url.pathname.split('/').pop()!;
 
     turnNotifications.cancel(sessionId);
-    geminiSessions.closeSession(sessionId);
     // Clean up background processes for this session before deleting
     await backgroundProcessManager.cleanupSession(sessionId);
 
-    // Clean up SDK stream (aborts subprocess, completes message queue)
+    // Clean up SDK stream (aborts subprocess, completes message queue) before closing Gemini ACP
     sessionStreamManager.cleanupSession(sessionId, 'session_deleted');
+    geminiSessions.closeSession(sessionId);
 
     // Also delete the query
     activeQueries.delete(sessionId);
@@ -169,6 +169,7 @@ export async function handleSessionRoutes(
 
       // Cleanup SDK stream to force respawn with new cwd on next message
       sessionStreamManager.cleanupSession(sessionId, 'directory_changed');
+      geminiSessions.closeSession(sessionId);
       activeQueries.delete(sessionId);
 
       console.log(`🔄 SDK subprocess will restart with new cwd on next message (no resume)`);
@@ -224,6 +225,7 @@ export async function handleSessionRoutes(
 
       // Cleanup SDK stream to force respawn with updated GitHub context
       sessionStreamManager.cleanupSession(sessionId, 'github_repo_changed');
+      geminiSessions.closeSession(sessionId);
       activeQueries.delete(sessionId);
 
       console.log(`🔄 SDK subprocess will restart with GitHub context on next message`);
@@ -454,6 +456,7 @@ export async function handleSessionRoutes(
 
       // Cleanup SDK stream
       sessionStreamManager.cleanupSession(sessionId, 'model_changed');
+      geminiSessions.closeSession(sessionId);
       activeQueries.delete(sessionId);
 
       const session = sessionDb.getSession(sessionId);

@@ -217,15 +217,17 @@ export function createChatBridgeHandler(deps: ChatBridgeDeps) {
   const readBranch = deps.readBranch ?? readGitBranch;
   const pairHistory = new Map<string, number[]>();
 
-  const checkRateLimit = (senderId: string, targetId: string): string | null => {
+  const checkRateLimit = (senderId: string, targetId: string, record = true): string | null => {
     const key = `${senderId}->${targetId}`;
     const cutoff = now() - RATE_LIMIT_WINDOW_MS;
     const recent = (pairHistory.get(key) ?? []).filter(t => t > cutoff);
     if (recent.length >= RATE_LIMIT_MAX) {
       return `Rate limit reached: at most ${RATE_LIMIT_MAX} messages per 5 minutes to chat ${targetId}. Wait before messaging again.`;
     }
-    recent.push(now());
-    pairHistory.set(key, recent);
+    if (record) {
+      recent.push(now());
+      pairHistory.set(key, recent);
+    }
     return null;
   };
 
@@ -350,10 +352,11 @@ export function createChatBridgeHandler(deps: ChatBridgeDeps) {
 
       const running = deps.isRunning(target.id);
       if (running) {
-        const limited = checkRateLimit(callerId, target.id);
+        const limited = checkRateLimit(callerId, target.id, false);
         if (limited) return { text: limited, isError: true };
         try {
           await deps.steerRunning(target, formatted);
+          checkRateLimit(callerId, target.id, true);
           return {
             text: JSON.stringify({
               delivered: true,
@@ -510,11 +513,17 @@ export async function handleChatBridgeMcpRoute(
           const message = sessionDb.addMessage(target.id, 'user', formattedMessage);
           sessionStreamManager.safeSend(target.id, JSON.stringify({ type: 'session_message', sessionId: target.id, message }));
         };
-        if (provider === 'gemini' && geminiSessions.isActive(target.id)) {
+        if (provider === 'gemini') {
+          if (!geminiSessions.isActive(target.id) || !geminiSessions.activeTurnId(target.id)) {
+            throw new Error('Target Gemini chat is still starting its turn; retry message_chat shortly.');
+          }
           geminiSessions.steer(target.id, formattedMessage, [], { onDelivered: persistAndBroadcast });
           return;
         }
-        if (provider === 'codex' && codexSessions.isActive(target.id)) {
+        if (provider === 'codex') {
+          if (!codexSessions.isActive(target.id) || !codexSessions.activeTurnId(target.id)) {
+            throw new Error('Target Codex chat is still starting its turn; retry message_chat shortly.');
+          }
           await codexSessions.steer(target.id, formattedMessage, [], persistAndBroadcast);
           return;
         }

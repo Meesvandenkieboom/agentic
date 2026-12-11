@@ -13,6 +13,7 @@ import { CodexMessageStore } from '../codex/messageStore';
 import { geminiSessions, toAcpMcpServers } from '../providers/gemini';
 import { orchestratorMcpServer } from '../orchestrator/mcpServer';
 import { orchestratorProgress } from '../orchestrator/progressTracker';
+import { formatBranchHistory } from './branchContext';
 
 /** Same persistence and event flow as the Codex path; Gemini events use the Codex shapes. */
 export async function handleGeminiProvider(
@@ -80,6 +81,10 @@ export async function handleGeminiProvider(
       effort,
       mcpServers: toAcpMcpServers(effectiveMcpServers),
       developerInstructions,
+      fallbackHistory: () => {
+        const prior = sessionDb.getSessionMessages(sessionId).slice(0, -1);
+        return prior.length > 0 ? formatBranchHistory(prior) : '';
+      },
       imagePaths,
       onSessionId: id => sessionDb.updateSdkSessionId(sessionId, id),
     });

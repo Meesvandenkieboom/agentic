@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import { extname } from 'node:path';
+import { readFileSync, realpathSync } from 'node:fs';
+import { extname, resolve } from 'node:path';
 import { createPatch } from 'diff';
 import { AcpConnection, AcpRpcError, type AcpNotification, type AcpRequest } from '../gemini/acp';
 import { noteAgentCommand } from '../review';
@@ -15,6 +15,8 @@ export interface RunGeminiOptions {
   effort?: string;
   mcpServers?: unknown[];
   developerInstructions?: string;
+  /** Optional portable history injected if `session/resume` fails and falls back to `session/new`. */
+  fallbackHistory?: () => string;
   imagePaths?: string[];
   onSessionId?: (id: string) => void;
   /** Ephemeral subagent run: uses a dedicated `agy acp` process torn down immediately when done. */
@@ -57,6 +59,8 @@ interface ActiveRun {
   acpSessionId: string | null;
   turnId: string | null;
   cancelling: boolean;
+  abortedLocally: boolean;
+  closed: boolean;
   settled: boolean;
   emit: CodexEventCallback;
   tools: Map<string, Raw>;
@@ -78,6 +82,12 @@ const buildPromptBlocks = (text: string, imagePaths?: string[]) => [
   ...(text.trim() ? [{ type: 'text', text }] : []),
   ...(imagePaths ?? []).map(p => ({ type: 'image', mimeType: MIME[extname(p).toLowerCase()] ?? 'image/png', data: readFileSync(p).toString('base64') })),
 ];
+
+function canonicalizeCwd(cwd: string): string {
+  const trimmed = cwd.trim();
+  if (!trimmed) throw new Error('Working directory is required for Gemini.');
+  try { return realpathSync(trimmed); } catch { return resolve(trimmed); }
+}
 
 /** Agentic's MCP map → ACP's mcpServers list (stdio and http). */
 export function toAcpMcpServers(servers: Record<string, unknown>): unknown[] {
@@ -153,15 +163,25 @@ export class GeminiSessions {
   warmConnectionCount(): number { return this.connections.size; }
 
   closeSession(sessionId: string): void {
+    const active = this.runs.get(sessionId);
+    if (active) active.closed = true;
     const entry = this.connections.get(sessionId);
-    if (!entry) return;
-    this.connections.delete(sessionId);
-    entry.acp.stop();
+    if (entry) {
+      this.connections.delete(sessionId);
+      entry.acp.stop();
+    }
+    if (active && (!entry || active.acp !== entry.acp)) {
+      active.acp.stop();
+    }
     this.updateSweepTimer();
   }
 
   stopAll(): void {
     if (this.sweepTimer) { clearInterval(this.sweepTimer); this.sweepTimer = null; }
+    for (const run of this.runs.values()) {
+      run.closed = true;
+      run.acp.stop();
+    }
     for (const entry of this.connections.values()) entry.acp.stop();
     this.connections.clear();
     this.sharedAcp?.stop();
@@ -212,7 +232,8 @@ export class GeminiSessions {
       clearInterval(this.sweepTimer);
       this.sweepTimer = null;
     } else if (this.connections.size > 0 && !this.sweepTimer) {
-      this.sweepTimer = setInterval(() => this.evictIdleConnections(), SWEEP_INTERVAL_MS);
+      const interval = Math.min(SWEEP_INTERVAL_MS, Math.max(1_000, Math.floor(this.idleTtlMs / 3)));
+      this.sweepTimer = setInterval(() => this.evictIdleConnections(), interval);
       this.sweepTimer.unref();
     }
   }
@@ -241,64 +262,84 @@ export class GeminiSessions {
     this.updateSweepTimer();
   }
 
-  async run(prompt: string, cwd: string, emit: CodexEventCallback, opts: RunGeminiOptions): Promise<void> {
+  async run(prompt: string, rawCwd: string, emit: CodexEventCallback, opts: RunGeminiOptions): Promise<void> {
     if (this.runs.has(opts.sessionId)) throw new Error('This chat already has an active Gemini turn.');
+    if (opts.signal?.aborted) { emit({ type: 'result', success: false }); return; }
+    const cwd = canonicalizeCwd(rawCwd);
     const ephemeral = opts.ephemeral === true;
     const { acp, live, owned } = this.acquireConnection(opts.sessionId, cwd, ephemeral);
     const run: ActiveRun = {
-      acp, acpSessionId: null, turnId: null, cancelling: false, settled: false, emit,
+      acp, acpSessionId: null, turnId: null, cancelling: false, abortedLocally: false, closed: false, settled: false, emit,
       tools: new Map(), textId: null, thoughtId: null, texts: new Map(), seq: 0,
       promptGen: 0, activePrompt: null, pendingSteers: [],
     };
     this.runs.set(opts.sessionId, run);
     let stopTimer: ReturnType<typeof setTimeout> | undefined;
     let success: boolean | undefined;
-    let resolveEphemeralAbort: ((value: PromptResult) => void) | null = null;
-    const ephemeralAbortPromise = ephemeral
-      ? new Promise<PromptResult>(resolve => { resolveEphemeralAbort = resolve; })
-      : null;
     const cancel = () => {
       run.cancelling = true;
-      if (!run.acpSessionId || stopTimer) return;
+      if (ephemeral && owned) {
+        // Ephemeral subagent runs are abandoned immediately on cancel/timeout: terminate the dedicated worker now.
+        run.abortedLocally = true;
+        acp.stop(new Error('Gemini subagent cancelled.'));
+        return;
+      }
+      if (!run.acpSessionId) {
+        // Cancelled during initialize / session/resume / session/new before a prompt started.
+        if (!this.sharedAcp) {
+          run.abortedLocally = true;
+          acp.stop(new Error('Gemini turn cancelled during startup.'));
+        }
+        return;
+      }
+      if (stopTimer) return;
       try { acp.notify('session/cancel', { sessionId: run.acpSessionId }); } catch { /* already disconnected */ }
       stopTimer = setTimeout(() => {
-        if (ephemeral) {
-          if (owned) acp.stop(new Error('Gemini subagent cancelled.'));
-          resolveEphemeralAbort?.({ stopReason: 'cancelled' });
-          return;
-        }
         acp.stop(new Error('Gemini did not finish stopping. It was restarted; send a new message to resume the conversation.'));
       }, this.stopTimeoutMs);
+      stopTimer.unref();
     };
     opts.signal?.addEventListener('abort', cancel);
     try {
       if (opts.signal?.aborted) { run.settled = true; success = false; return; }
       const mcpServers = opts.mcpServers ?? [];
-      let id = opts.resumeSessionId ?? null, fresh = false;
+      let id = opts.resumeSessionId ?? null, fresh = false, resumeFallback = false;
       if (id && !live.has(id)) {
         try { await acp.request('session/resume', { sessionId: id, cwd, mcpServers }); }
         catch (error) {
           if (!(error instanceof AcpRpcError)) throw error;
           console.warn(`Gemini session ${id} could not be resumed (${error.message}); starting a new one.`);
           id = null;
+          resumeFallback = true;
         }
       }
+      if (opts.signal?.aborted || run.closed) { run.settled = true; if (!run.closed) success = false; return; }
       if (!id) {
-        id = (await acp.request<{ sessionId: string }>('session/new', { cwd, mcpServers })).sessionId;
+        const created = await acp.request<{ sessionId: string }>('session/new', { cwd, mcpServers });
+        if (opts.signal?.aborted || run.closed) { run.settled = true; if (!run.closed) success = false; return; }
+        id = created.sessionId;
         fresh = true;
         opts.onSessionId?.(id);
       }
       if (!ephemeral) live.add(id);
       run.acpSessionId = id;
       await acp.request('session/set_config_option', { sessionId: id, configId: 'model', value: opts.model });
-      // Not every model offers every level; keep the session default then.
-      if (opts.effort) await acp.request('session/set_config_option', { sessionId: id, configId: 'thought_level', value: opts.effort }).catch(() => {});
-      if (opts.signal?.aborted) { run.settled = true; success = false; return; }
+      // Not every model offers every level; ignore RPC invalid-value errors, but rethrow disconnects.
+      if (opts.effort) {
+        await acp.request('session/set_config_option', { sessionId: id, configId: 'thought_level', value: opts.effort })
+          .catch(error => { if (!(error instanceof AcpRpcError)) throw error; });
+      }
+      if (opts.signal?.aborted || run.closed) { run.settled = true; if (!run.closed) success = false; return; }
 
       run.turnId = randomUUID();
       emit({ type: 'turn_started', turnId: run.turnId });
-      const text = fresh && opts.developerInstructions ? `${opts.developerInstructions}\n\n${prompt}` : prompt;
-      const blocks = buildPromptBlocks(text, opts.imagePaths);
+      const historyPrefix = resumeFallback ? (opts.fallbackHistory?.().trim() || '') : '';
+      const parts = [
+        fresh && opts.developerInstructions ? opts.developerInstructions : '',
+        historyPrefix,
+        prompt,
+      ].filter(Boolean);
+      const blocks = buildPromptBlocks(parts.join('\n\n'), opts.imagePaths);
       let currentGen = ++run.promptGen;
       let currentPromise = acp.request<PromptResult>('session/prompt', { sessionId: id, prompt: blocks }, null);
       if (ephemeral) void currentPromise.catch(() => {});
@@ -307,9 +348,7 @@ export class GeminiSessions {
       let result!: PromptResult;
       for (;;) {
         try {
-          result = ephemeralAbortPromise
-            ? await Promise.race([currentPromise, ephemeralAbortPromise])
-            : await currentPromise;
+          result = await currentPromise;
         } catch (error) {
           if (run.promptGen !== currentGen && run.activePrompt) {
             currentGen = run.promptGen;
@@ -336,6 +375,11 @@ export class GeminiSessions {
       success = result.stopReason === 'end_turn';
     } catch (error) {
       run.settled = true;
+      if (run.closed) return;
+      if (run.abortedLocally && opts.signal?.aborted) {
+        success = false;
+        return;
+      }
       if (error instanceof AcpRpcError && /auth/i.test(error.message)) {
         throw new Error('Gemini is not logged in. Run `agy acp --login` in a terminal once, then send your message again.');
       }
@@ -350,12 +394,18 @@ export class GeminiSessions {
       this.runs.delete(opts.sessionId);
       if (owned) {
         acp.stop();
-      } else {
+      } else if (!this.sharedAcp) {
         const entry = this.connections.get(opts.sessionId);
-        if (entry) entry.lastUsedAt = Date.now();
+        if (entry?.acp === acp) {
+          if (!acp.connected) this.connections.delete(opts.sessionId);
+          else entry.lastUsedAt = Date.now();
+        } else {
+          // Detached connection (e.g., evicted/closed mid-turn): guarantee no orphaned child survives.
+          acp.stop();
+        }
         this.evictIdleConnections();
       }
-      if (success !== undefined) emit({ type: 'result', success });
+      if (success !== undefined && !run.closed) emit({ type: 'result', success });
     }
   }
 
@@ -366,7 +416,7 @@ export class GeminiSessions {
    */
   steer(sessionId: string, text: string, imagePaths: string[], opts: SteerGeminiOptions): void {
     const run = this.runs.get(sessionId);
-    if (!run || !run.acpSessionId || !run.turnId || run.cancelling || run.settled) {
+    if (!run || !run.acpSessionId || !run.turnId || run.cancelling || run.closed || run.settled) {
       throw new Error('This turn is no longer accepting input. Your draft has been kept.');
     }
     if (opts.turnId !== undefined && opts.turnId !== run.turnId) {

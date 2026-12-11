@@ -76,5 +76,6 @@ createInterface({ input: process.stdin }).on('line', line => {
     case 'session/cancel': cancelWaiters.get(params.sessionId)?.(); return;
     case 'test/received': return write({ id, result: received });
     case 'test/cwd': return write({ id, result: process.cwd() });
+    case 'test/pwd': return write({ id, result: process.env.PWD ?? '' });
   }
 });

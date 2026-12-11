@@ -222,11 +222,23 @@ describe('Gemini per-session workspace isolation', () => {
       expect(created.map(c => c.cwd)).toEqual([wsA, wsB]);
       expect(await created[0].acp.request<string>('test/cwd', {})).toBe(wsA);
       expect(await created[1].acp.request<string>('test/cwd', {})).toBe(wsB);
+      if (process.platform !== 'win32') {
+        expect(await created[0].acp.request<string>('test/pwd', {})).toBe(wsA);
+        expect(await created[1].acp.request<string>('test/pwd', {})).toBe(wsB);
+      }
       expect(sessions.warmConnectionCount()).toBe(2);
 
-      // Reusing chat-a in the same workspace keeps its warm process (no third spawn).
-      await sessions.run('hello', wsA, () => {}, { sessionId: 'chat-a', resumeSessionId: 's1', model: 'gemini-4-neon' });
+      // Trailing slash / unnormalized path canonicalizes to wsA and reuses its warm process.
+      await sessions.run('hello', `${wsA}/`, () => {}, { sessionId: 'chat-a', resumeSessionId: 's1', model: 'gemini-4-neon' });
       expect(created).toHaveLength(2);
+
+      // Pre-aborted signal never spawns a new process or evicts existing ones.
+      const preAborted = new AbortController();
+      preAborted.abort();
+      const preEvents: CodexEvent[] = [];
+      await sessions.run('hello', wsA, e => preEvents.push(e), { sessionId: 'chat-aborted', model: 'gemini-4-neon', signal: preAborted.signal });
+      expect(created).toHaveLength(2);
+      expect(preEvents).toEqual([{ type: 'result', success: false }]);
 
       // Ephemeral subagent run spawns a dedicated process in wsB and tears it down immediately.
       await sessions.run('hello', wsB, () => {}, { sessionId: 'sub-1', model: 'gemini-4-neon', ephemeral: true });
@@ -248,6 +260,87 @@ describe('Gemini per-session workspace isolation', () => {
 
       sessions.stopAll();
       expect(sessions.warmConnectionCount()).toBe(0);
+    } finally {
+      sessions.stopAll();
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it('terminates active ephemeral subagents on stopAll() and immediate abort, silences closeSession(), and injects fallbackHistory on resume miss', async () => {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), 'gemini-iso-edge-')));
+    const created: AcpConnection[] = [];
+    const sessions = new GeminiSessions(cwd => {
+      const acp = new AcpConnection(() => [process.execPath, fake], 2_000, cwd);
+      conns.push(acp);
+      created.push(acp);
+      return acp;
+    }, { stopTimeoutMs: 30_000 });
+
+    try {
+      // 1. Aborting an active ephemeral subagent kills its dedicated worker immediately (not waiting 30s).
+      const ac = new AbortController();
+      const subEvents: CodexEvent[] = [];
+      const subDone = sessions.run('wait', base, e => subEvents.push(e), {
+        sessionId: 'sub-abort', model: 'gemini-4-neon', signal: ac.signal, ephemeral: true,
+      });
+      for (let n = 0; !sessions.activeTurnId('sub-abort'); n++) {
+        if (n > 200) throw new Error('subagent never started');
+        await Bun.sleep(5);
+      }
+      const t0 = Date.now();
+      ac.abort();
+      await subDone;
+      expect(Date.now() - t0).toBeLessThan(2_000);
+      expect(created[0].connected).toBe(false);
+      expect(subEvents.at(-1)).toEqual({ type: 'result', success: false });
+
+      // 2. stopAll() terminates active ephemeral runs too (no orphaned workers on shutdown).
+      const sub2Done = sessions.run('wait', base, () => {}, {
+        sessionId: 'sub-shutdown', model: 'gemini-4-neon', ephemeral: true,
+      });
+      for (let n = 0; !sessions.activeTurnId('sub-shutdown'); n++) {
+        if (n > 200) throw new Error('subagent 2 never started');
+        await Bun.sleep(5);
+      }
+      sessions.stopAll();
+      await sub2Done;
+      expect(created[1].connected).toBe(false);
+
+      // 3. closeSession() during an active interactive turn resolves silently without throwing or emitting result.
+      const closedEvents: CodexEvent[] = [];
+      const activeDone = sessions.run('wait', base, e => closedEvents.push(e), {
+        sessionId: 'chat-del', model: 'gemini-4-neon',
+      });
+      for (let n = 0; !sessions.activeTurnId('chat-del'); n++) {
+        if (n > 200) throw new Error('chat never started');
+        await Bun.sleep(5);
+      }
+      sessions.closeSession('chat-del');
+      await activeDone;
+      expect(created[2].connected).toBe(false);
+      expect(closedEvents.some(e => e.type === 'result')).toBe(false);
+
+      // 4. Resume miss invokes fallbackHistory and sends it in the fresh prompt.
+      await sessions.run('follow up', base, () => {}, {
+        sessionId: 'chat-fallback',
+        resumeSessionId: 'gone',
+        model: 'gemini-4-neon',
+        fallbackHistory: () => 'PRIOR_CONTEXT_MARKER',
+      });
+      const sent = await received(created[3]);
+      const promptReq = sent.find(m => m.method === 'session/prompt');
+      expect(JSON.stringify(promptReq?.params)).toContain('PRIOR_CONTEXT_MARKER');
+
+      // 5. Missing workspace reports a clear working directory error instead of "Install the Antigravity CLI".
+      const missingDir = join(base, 'does-not-exist');
+      await expect(sessions.run('hello', missingDir, () => {}, {
+        sessionId: 'chat-missing', model: 'gemini-4-neon',
+      })).rejects.toThrow('Working directory does not exist');
+
+      // 6. Empty cwd is rejected immediately.
+      await expect(sessions.run('hello', '   ', () => {}, {
+        sessionId: 'chat-empty', model: 'gemini-4-neon',
+      })).rejects.toThrow('Working directory is required');
     } finally {
       sessions.stopAll();
       rmSync(base, { recursive: true, force: true });
