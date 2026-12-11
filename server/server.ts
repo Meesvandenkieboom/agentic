@@ -68,7 +68,7 @@ import { handleChatBridgeMcpRoute } from "./chatBridge";
 import { handleWebSocketMessage, isChatSubmitting, triggerInternalChatTurn } from "./websocket/messageHandlers";
 import type { ChatWebSocketData } from "./websocket/types";
 import { codexAppServer } from './codex/appServer';
-import { acpConnection } from './gemini/acp';
+import { geminiSessions } from './providers/gemini';
 import { sessionStreamManager } from "./sessionStreamManager";
 import { startOAuthTokenSync } from "./oauthTokenSync";
 import { runStartupMigrations } from "./utils/configMigration";
@@ -122,7 +122,7 @@ const _mcpShutdownHandler = (signal: 'SIGINT' | 'SIGTERM') => {
   stopAgenticReview();
   sessionStreamManager.shutdown();
   codexAppServer.stop();
-  acpConnection.stop();
+  geminiSessions.stopAll();
   Promise.all([shutdownAllMcpBridges(), shutdownMcpEndpoints(), shutdownOrchestratorMcpServer()])
     .catch((err) => console.error(`MCP bridge shutdown error on ${signal}:`, err))
     .finally(() => {

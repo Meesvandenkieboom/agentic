@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, it } from 'bun:test';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { AcpConnection } from '../gemini/acp';
 import { GeminiSessions, toAcpMcpServers, toToolBlock } from './gemini';
 import type { CodexEvent } from './codex';
@@ -193,5 +196,61 @@ describe('Gemini mapping', () => {
     expect(toToolBlock({ toolCallId: 'r', kind: 'read', locations: [{ path: '/a' }] }).input).toEqual({ file_path: '/a', status: '' });
     expect(toToolBlock({ toolCallId: 's', kind: 'search', name: 'grep_search', rawInput: { Query: 'x' }, status: 'completed' })).toEqual(
       { type: 'tool_use', id: 's', name: 'grep_search', input: { Query: 'x', status: 'completed' } });
+  });
+});
+
+describe('Gemini per-session workspace isolation', () => {
+  it('spawns a dedicated agy acp process in each chat workspace so sibling workspaces never accumulate', async () => {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), 'gemini-iso-')));
+    const wsA = join(base, 'chat-a');
+    const wsB = join(base, 'chat-b');
+    mkdirSync(wsA);
+    mkdirSync(wsB);
+
+    const created: { cwd: string; acp: AcpConnection }[] = [];
+    const sessions = new GeminiSessions(cwd => {
+      const acp = new AcpConnection(() => [process.execPath, fake], 2_000, cwd);
+      conns.push(acp);
+      created.push({ cwd, acp });
+      return acp;
+    }, { stopTimeoutMs: 500, maxIdleConnections: 2 });
+
+    try {
+      await sessions.run('hello', wsA, () => {}, { sessionId: 'chat-a', model: 'gemini-4-neon' });
+      await sessions.run('hello', wsB, () => {}, { sessionId: 'chat-b', model: 'gemini-4-neon' });
+
+      expect(created.map(c => c.cwd)).toEqual([wsA, wsB]);
+      expect(await created[0].acp.request<string>('test/cwd', {})).toBe(wsA);
+      expect(await created[1].acp.request<string>('test/cwd', {})).toBe(wsB);
+      expect(sessions.warmConnectionCount()).toBe(2);
+
+      // Reusing chat-a in the same workspace keeps its warm process (no third spawn).
+      await sessions.run('hello', wsA, () => {}, { sessionId: 'chat-a', resumeSessionId: 's1', model: 'gemini-4-neon' });
+      expect(created).toHaveLength(2);
+
+      // Ephemeral subagent run spawns a dedicated process in wsB and tears it down immediately.
+      await sessions.run('hello', wsB, () => {}, { sessionId: 'sub-1', model: 'gemini-4-neon', ephemeral: true });
+      expect(created).toHaveLength(3);
+      expect(created[2].cwd).toBe(wsB);
+      expect(created[2].acp.connected).toBe(false);
+      expect(sessions.warmConnectionCount()).toBe(2);
+
+      // Changing chat-a's workspace replaces its old process so the old cwd never stays attached.
+      await sessions.run('hello', wsB, () => {}, { sessionId: 'chat-a', resumeSessionId: 's1', model: 'gemini-4-neon' });
+      expect(created).toHaveLength(4);
+      expect(created[0].acp.connected).toBe(false);
+      expect(created[3].cwd).toBe(wsB);
+
+      // Opening a 3rd idle chat evicts the oldest idle connection (maxIdleConnections = 2).
+      await sessions.run('hello', wsA, () => {}, { sessionId: 'chat-c', model: 'gemini-4-neon' });
+      expect(sessions.warmConnectionCount()).toBe(2);
+      expect(created[1].acp.connected).toBe(false);
+
+      sessions.stopAll();
+      expect(sessions.warmConnectionCount()).toBe(0);
+    } finally {
+      sessions.stopAll();
+      rmSync(base, { recursive: true, force: true });
+    }
   });
 });

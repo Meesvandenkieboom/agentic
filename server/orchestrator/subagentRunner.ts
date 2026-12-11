@@ -10,8 +10,7 @@ import { getClaudeThinkingOptions } from '../websocket/claudeThinking';
 import { getMcpServers, toCodexMcpServers } from '../mcpServers';
 import { mcpClientManager } from '../mcpClientManager';
 import { codexSessions } from '../providers/codex';
-import { GeminiSessions, geminiSessions, toAcpMcpServers } from '../providers/gemini';
-import { AcpConnection } from '../gemini/acp';
+import { geminiSessions, toAcpMcpServers } from '../providers/gemini';
 import type { NestedSubagentTool } from './progressTracker';
 
 const MAX_RESULT_CHARS = 32_000;
@@ -200,46 +199,37 @@ async function runGeminiSubagent(
   const textBlocks = new Map<string, string>();
   const textOrder: string[] = [];
 
-  // If the parent orchestrator is also Gemini, run the subagent on a dedicated ACP
-  // connection so `agy acp` can never deadlock by serializing prompts on one process.
-  const isolatedAcp = req.parentProvider === 'gemini' ? new AcpConnection() : null;
-  const runner = isolatedAcp ? new GeminiSessions(isolatedAcp) : geminiSessions;
-
-  try {
-    await runner.run(
-      req.prompt,
-      req.workingDir,
-      (event) => {
-        if (req.signal.aborted) return;
-        if (event.type === 'block') {
-          if (event.block.type === 'text') {
-            if (!textBlocks.has(event.block.id)) textOrder.push(event.block.id);
-            textBlocks.set(event.block.id, event.block.text);
-          } else if (event.block.type === 'tool_use') {
-            req.onNestedTool?.({
-              type: 'tool_use',
-              id: event.block.id,
-              name: event.block.name,
-              input: event.block.input,
-            });
-          }
+  // Ephemeral runs always spawn a dedicated `agy acp` in `req.workingDir` and tear it down
+  // in `finally`, so subagents never inherit sibling chat workspaces or deadlock each other.
+  await geminiSessions.run(
+    req.prompt,
+    req.workingDir,
+    (event) => {
+      if (req.signal.aborted) return;
+      if (event.type === 'block') {
+        if (event.block.type === 'text') {
+          if (!textBlocks.has(event.block.id)) textOrder.push(event.block.id);
+          textBlocks.set(event.block.id, event.block.text);
+        } else if (event.block.type === 'tool_use') {
+          req.onNestedTool?.({
+            type: 'tool_use',
+            id: event.block.id,
+            name: event.block.name,
+            input: event.block.input,
+          });
         }
-      },
-      {
-        sessionId: subSessionId,
-        model: apiModelId,
-        effort,
-        mcpServers,
-        developerInstructions: instructions,
-        signal: req.signal,
-        ephemeral: true,
       }
-    );
-  } finally {
-    if (isolatedAcp) {
-      isolatedAcp.stop();
+    },
+    {
+      sessionId: subSessionId,
+      model: apiModelId,
+      effort,
+      mcpServers,
+      developerInstructions: instructions,
+      signal: req.signal,
+      ephemeral: true,
     }
-  }
+  );
 
   const combined = textOrder.map(id => textBlocks.get(id) || '').filter(Boolean).join('\n\n');
   return combined || '(Subagent completed without text output.)';

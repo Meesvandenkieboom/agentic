@@ -10,6 +10,7 @@ import { setupSessionCommands } from "../commandSetup";
 import { normalizeModelId } from "../../client/config/models";
 import { handleCodexRoutes } from '../codex/routes';
 import { handleGeminiSteerRoute } from '../gemini/routes';
+import { geminiSessions } from '../providers/gemini';
 import { handleClaudeSteerRoute } from './claudeSteer';
 import { turnNotifications } from '../notifications';
 import type { ChatSearchFilter } from '../../shared/chatSearch';
@@ -115,6 +116,7 @@ export async function handleSessionRoutes(
     const sessionId = url.pathname.split('/').pop()!;
 
     turnNotifications.cancel(sessionId);
+    geminiSessions.closeSession(sessionId);
     // Clean up background processes for this session before deleting
     await backgroundProcessManager.cleanupSession(sessionId);
 

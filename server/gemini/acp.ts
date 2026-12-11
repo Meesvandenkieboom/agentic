@@ -15,7 +15,7 @@ export function getAgyCommand(): string {
   return Bun.which('agy') ?? join(homedir(), '.local', 'bin', process.platform === 'win32' ? 'agy.exe' : 'agy');
 }
 
-/** One `agy acp` stdio connection shared by all Gemini chats. */
+/** One `agy acp` stdio connection scoped to a single workspace `cwd`. */
 export class AcpConnection {
   private child: ChildProcessWithoutNullStreams | null = null;
   private starting: Promise<void> | null = null;
@@ -25,7 +25,11 @@ export class AcpConnection {
   private requests = new Set<(event: AcpRequest) => void>();
   private disconnects = new Set<(error: Error) => void>();
 
-  constructor(private readonly command = () => [getAgyCommand(), 'acp', '--disable-telemetry'], private readonly requestTimeoutMs = 60_000) {}
+  constructor(
+    private readonly command = () => [getAgyCommand(), 'acp', '--disable-telemetry'],
+    private readonly requestTimeoutMs = 60_000,
+    readonly cwd?: string,
+  ) {}
 
   get connected(): boolean { return this.child !== null; }
 
@@ -42,7 +46,7 @@ export class AcpConnection {
 
   private async launch(): Promise<void> {
     const [bin, ...args] = this.command();
-    const child = spawn(bin, args, { stdio: 'pipe', windowsHide: true });
+    const child = spawn(bin, args, { stdio: 'pipe', windowsHide: true, ...(this.cwd ? { cwd: this.cwd } : {}) });
     this.child = child;
     const lines = createInterface({ input: child.stdout });
     child.stderr.resume();
@@ -127,6 +131,3 @@ export class AcpConnection {
 
   stop(reason = new Error('Gemini (agy) shut down.')): void { if (this.child) this.fail(this.child, reason); }
 }
-
-export const acpConnection = new AcpConnection();
-process.once('exit', () => acpConnection.stop());
